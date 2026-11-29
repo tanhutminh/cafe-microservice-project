@@ -103,18 +103,18 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
   lacks `sha256sum`).
 - A GCP project with billing enabled. This guide's project runs on a **Free Trial** billing
   account, which ends on **2026-12-08** or once its $300 (~7,875,000₫) credit is spent, whichever
-  comes first (Console → Billing → Overview, "Free credit", shows the days and credit left). When
-  it ends, every resource is stopped; unless the billing account is upgraded within the following
-  30-day grace period, everything in the project is permanently deleted: the cluster with its
-  persistent disks (Postgres's and Kafka's data), the GCS backup bucket, Secret Manager, Artifact
-  Registry and the IAM and Workload Identity setup. Upgrading during the grace period means you
-  *might* be able to recover them; Google doesn't promise it. Before the end date, either upgrade
-  the billing account to a paid one (unused credit is kept until its own expiry) or copy the whole
-  backup bucket out of the project — to a bucket in a project on a different, paid billing account,
-  or with `gcloud storage rsync -r gs://cafe-microservices-cafe-pg-backups <dir>`. Copy every
-  prefix, since a recovery moves the backups under a new one, and base backups and WAL together,
-  since one is useless without the other; restoring from either copy is covered at the end of
-  "Recovering after losing the Postgres cluster". The bucket holds only Postgres's data; see the
+  comes first (Console → **Billing** → **Overview**, **Free credit**, shows the days and credit
+  left). When it ends, every resource is stopped; unless the billing account is upgraded within the
+  following 30-day grace period, everything in the project is permanently deleted: the cluster with
+  its persistent disks (Postgres's and Kafka's data), the GCS backup bucket, Secret Manager,
+  Artifact Registry and the IAM and Workload Identity setup. Upgrading during the grace period means
+  you *might* be able to recover them; Google doesn't promise it. Before the end date, either
+  upgrade the billing account to a paid one (unused credit is kept until its own expiry) or copy the
+  whole backup bucket out of the project — to a bucket in a project on a different, paid billing
+  account, or with `gcloud storage rsync -r gs://cafe-microservices-cafe-pg-backups <dir>`. Copy
+  every prefix, since a recovery moves the backups under a new one, and base backups and WAL
+  together, since one is useless without the other; restoring from either copy is covered at the end
+  of "Recovering after losing the Postgres cluster". The bucket holds only Postgres's data; see the
   next bullet for Kafka's.
 - Kafka's data has no backup: it only carries saga messages in transit, and losing it loses those
   not yet consumed. order-service's saga reconciliation re-sends the command of an order left
@@ -214,14 +214,14 @@ a budget with this name already exists, keep that one — a second would send ev
 and bring it in line with the update block below; if it prints more than one name, first delete
 all but one with `gcloud billing budgets delete` and rerun the block.
 
-Check once, a day or more after Step 1 has created the cluster, in Console → Billing → Cost
-breakdown, that the control-plane fee is offset: filter to this project and the Kubernetes Engine
-service, and set Time range to Charge period, covering days the cluster existed (the default,
-Billing period, only lists months already invoiced). The budget already subtracts the credit types
-on three of the report's lines: "Free tier usage" (`FREE_TIER`), "Sustained use discounts"
-(`SUSTAINED_USAGE_DISCOUNT`) and "Spending-based discounts" (`DISCOUNT`). Any part offset by
-"Promotional credits" (`PROMOTION`) is a fee that GKE's free tier didn't waive, such as a second or
-regional cluster's; the trial credit pays it and the budget correctly counts it, so don't add
+Check once, a day or more after Step 1 has created the cluster, in Console → **Billing** → **Cost
+breakdown**, that the control-plane fee is offset: filter to this project and the Kubernetes Engine
+service, and set **Time range** to **Charge period**, covering days the cluster existed (the
+default, **Billing period**, only lists months already invoiced). The budget already subtracts the
+credit types on three of the report's lines: "Free tier usage" (`FREE_TIER`), "Sustained use
+discounts" (`SUSTAINED_USAGE_DISCOUNT`) and "Spending-based discounts" (`DISCOUNT`). Any part offset
+by "Promotional credits" (`PROMOTION`) is a fee that GKE's free tier didn't waive, such as a second
+or regional cluster's; the trial credit pays it and the budget correctly counts it, so don't add
 `PROMOTION`. If the offset shows under another line, add that line's credit type to
 `--filter-credit-types` in the create and update blocks and run the update block (after rerunning
 this section's first two blocks; the create block then stops and prints the budget's name). An
@@ -646,8 +646,8 @@ Templates ([deployment.yaml](https://github.com/tanhutminh/cafe-microservice-pro
   checked — more robust than a fixed `initialDelaySeconds` guess under JVM + Flyway boot time on
   a Spot node.
 - `terminationGracePeriodSeconds` is left unset, so each pod gets Kubernetes' default of 30s
-  between SIGTERM and SIGKILL; `docker-compose.yml`'s `stop_grace_period: 30s` mirrors it, so
-  change them together.
+  between SIGTERM and SIGKILL. `docker-compose.yml`'s `stop_grace_period: 30s` for the six backend
+  services mirrors it, so change them together.
 - Two separate pod volumes: `config` (a `configMap`) and `secrets-store` (a `csi` volume) — they
   cannot be nested under one `projected` volume, since `csi` isn't a valid `projected` source.
   The CSI volume **must** actually be mounted (not just declared) — an unmounted CSI volume
@@ -917,6 +917,11 @@ causes:
     To fix it, run `helm repo update` to download every index again, then rerun the command that
     failed.
 
+    If `helm repo update` reports that it couldn't update a repository, that repository's index is
+    still missing, and `helm dependency build` keeps failing. Remove a repository you no longer use
+    with `helm repo remove <repo>`; for one of the three added in Step 3, run `helm repo update`
+    again once its server can be reached.
+
     To keep the cache out of `%TEMP%`, set `HELM_CACHE_HOME` as in Prerequisites, including its
     `helm repo update` step.
 
@@ -1070,7 +1075,7 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
     the runner's temporary directory: jv by version, checked against its sha256, and the schema from
     a fixed SchemaStore commit. It runs only when the `dependabot` or `workflow` output is true, or
     on `workflow_dispatch`. GitHub checks the file again once it reaches `master`, so after merging
-    a change to it, look at `Recent update jobs` (see "Dependabot" below).
+    a change to it, look at **Recent update jobs** (see "Dependabot" below).
 
     `check-consistency.test.sh` runs the script on fixtures made from the files the script reads:
     one fixture left unchanged, each of the others edited for one case. For each edit it requires
@@ -1284,8 +1289,9 @@ enough:
   `<year>.<n>`. A new train in the same year is a minor version, for example 2025.0 to 2025.1. A new
   year's train is a major version, which the rule above already ignores. When bumping Boot's minor
   version, also set the nine ignored plugins' version properties (see "Nine Maven plugins" below) to
-  the versions the new Boot version manages. Then run `docker compose build` locally before merging.
-  These are the same steps as for a Dependabot Spring Boot PR (see "Spring Boot" below).
+  the values of the same-named properties in the new Boot version's `spring-boot-dependencies` pom.
+  Then run `docker compose build` locally before merging. These are the same steps as for a
+  Dependabot Spring Boot PR (see "Spring Boot" below).
 - **springdoc minor versions** — springdoc's compatibility matrix, in its FAQ, lists the springdoc
   minor versions built for each Boot minor version. When bumping Boot's minor version, also move
   springdoc to the newest one listed for the new Boot minor version. Then set
@@ -1309,18 +1315,19 @@ An `@dependabot ignore` comment on a PR also creates an ignore rule, but GitHub 
 the repo, so prefer a rule in `dependabot.yml`.
 
 Dependabot alerts and security updates are off in this repository. Either can be turned on under
-the repository's Settings → Advanced Security. `cooldown` holds back version updates only, not
-security updates. GitHub's docs say the ignore rules apply to security updates too, except for
+the repository's **Settings** → **Advanced Security**. `cooldown` holds back version updates only,
+not security updates. GitHub's docs say the ignore rules apply to security updates too, except for
 `update-types`. Dependabot's source applies only their `versions` to security updates, and no
 rule here sets `versions`.
 
 A Dependabot PR edits only the files of its own entries, so some PRs need more edits or a local
 check before merging. Push any edits to the PR's branch:
 
-- **Spring Boot** — set the nine ignored plugins' version properties to the versions the new Boot
-  version manages. Then run `docker compose build` locally on the PR's branch before merging. No PR
-  check runs the Spring Boot Maven plugin (its version is `spring-boot.version`) or the jar and
-  dependency plugins; only the image build does.
+- **Spring Boot** — set the nine ignored plugins' version properties to the values of the same-named
+  properties in the new Boot version's `spring-boot-dependencies` pom. Then run
+  `docker compose build` locally on the PR's branch before merging. No PR check runs the Spring Boot
+  Maven plugin (its version is `spring-boot.version`) or the jar and dependency plugins; only the
+  image build does.
 - **Maven or JRE image** — `build-and-push` never runs on a PR, so run `docker compose build`
   locally on the PR's branch before merging. For a JRE update, run
   `docker compose up -d --build --wait` instead; it fails if a container exits or fails its
@@ -1350,9 +1357,9 @@ Dependabot stops rebasing a PR once its branch has a commit Dependabot did not m
 the next check (monthly, or when a change to `dependabot.yml` reaches `master`), because that check
 can close a grouped PR and open a new one in its place.
 
-Each entry's recent update jobs and their logs are under Insights → Dependency graph →
-Dependabot (`Recent update jobs`). That page can also offer `Check for updates`, which starts a
-check at once.
+Each entry's recent update jobs and their logs are under **Insights** → **Dependency graph** →
+**Dependabot** (**Recent update jobs**). That page can also offer **Check for updates**, which
+starts a check at once.
 
 Dependabot does not update everything the repo pins. Besides the ignored updates above, these
 change only by hand:
@@ -1369,7 +1376,7 @@ change only by hand:
 
 ### Branch protection
 
-GitHub Settings → Branches → add a rule for `master`:
+GitHub **Settings** → **Branches** → add a rule for `master`:
 
 - **Require a pull request before merging** — see the Spotless note above for why this matters,
   not just as general good practice.
@@ -2143,13 +2150,13 @@ mục "Yêu cầu môi trường").
   (Sequoia) không có `sha256sum`).
 - Project GCP đã bật billing. Project của tài liệu này chạy trên billing account **Free Trial**,
   kết thúc vào ngày **2026-12-08** hoặc khi đã tiêu hết $300 (~7.875.000₫) credit, tuỳ mốc nào tới
-  trước (Console → Billing → Overview, mục "Free credit", cho biết số ngày và credit còn lại). Khi
-  đó mọi tài nguyên bị dừng; nếu không nâng cấp billing account trong 30 ngày gia hạn tiếp theo,
-  mọi thứ trong project bị xoá vĩnh viễn: cluster cùng các persistent disk (dữ liệu của Postgres và
-  Kafka), bucket backup trên GCS, Secret Manager, Artifact Registry và toàn bộ thiết lập IAM và
-  Workload Identity. Nâng cấp trong thời gian gia hạn thì *có thể* lấy lại được, nhưng Google không
-  cam kết. Trước ngày hết hạn, hoặc nâng cấp billing account lên tài khoản trả phí (credit chưa
-  dùng vẫn được giữ tới hạn của nó), hoặc chép toàn bộ bucket backup ra khỏi project — sang 1
+  trước (Console → **Billing** → **Overview**, mục **Free credit**, cho biết số ngày và credit còn
+  lại). Khi đó mọi tài nguyên bị dừng; nếu không nâng cấp billing account trong 30 ngày gia hạn tiếp
+  theo, mọi thứ trong project bị xoá vĩnh viễn: cluster cùng các persistent disk (dữ liệu của
+  Postgres và Kafka), bucket backup trên GCS, Secret Manager, Artifact Registry và toàn bộ thiết lập
+  IAM và Workload Identity. Nâng cấp trong thời gian gia hạn thì *có thể* lấy lại được, nhưng Google
+  không cam kết. Trước ngày hết hạn, hoặc nâng cấp billing account lên tài khoản trả phí (credit
+  chưa dùng vẫn được giữ tới hạn của nó), hoặc chép toàn bộ bucket backup ra khỏi project — sang 1
   bucket thuộc 1 project gắn với billing account trả phí khác, hoặc bằng
   `gcloud storage rsync -r gs://cafe-microservices-cafe-pg-backups <dir>`. Chép mọi prefix, vì sau
   1 lần khôi phục backup nằm dưới 1 prefix mới, và chép cả base backup lẫn WAL, vì thiếu 1 trong 2
@@ -2255,11 +2262,11 @@ budget cùng tên, giữ budget đó — budget thứ 2 sẽ gửi mọi cảnh 
 hình bằng block sửa budget bên dưới; nếu block in ra nhiều hơn 1 tên, trước hết xoá bớt bằng
 `gcloud billing budgets delete` cho tới khi chỉ còn 1, rồi chạy lại block.
 
-Kiểm tra 1 lần, từ khoảng 1 ngày sau khi Bước 1 tạo cluster, trong Console → Billing → Cost
-breakdown, rằng phí control plane đã được bù: lọc theo project này và dịch vụ Kubernetes Engine,
-và chọn Time range là Charge period, gồm những ngày cluster tồn tại (mặc định là Billing period,
-chỉ liệt kê các tháng đã xuất hoá đơn). Budget đã trừ các loại credit ở 3 dòng của report này:
-"Free tier usage" (`FREE_TIER`), "Sustained use discounts" (`SUSTAINED_USAGE_DISCOUNT`) và
+Kiểm tra 1 lần, từ khoảng 1 ngày sau khi Bước 1 tạo cluster, trong Console → **Billing** → **Cost
+breakdown**, rằng phí control plane đã được bù: lọc theo project này và dịch vụ Kubernetes Engine,
+và chọn **Time range** là **Charge period**, gồm những ngày cluster tồn tại (mặc định là **Billing
+period**, chỉ liệt kê các tháng đã xuất hoá đơn). Budget đã trừ các loại credit ở 3 dòng của report
+này: "Free tier usage" (`FREE_TIER`), "Sustained use discounts" (`SUSTAINED_USAGE_DISCOUNT`) và
 "Spending-based discounts" (`DISCOUNT`). Phần nào được bù bằng "Promotional credits" (`PROMOTION`)
 là phí mà ưu đãi miễn phí của GKE không miễn, ví dụ phí của cluster thứ 2 hoặc cluster regional;
 credit Free Trial trả phần đó và budget đúng khi tính nó là chi tiêu, nên đừng thêm `PROMOTION`.
@@ -2346,7 +2353,7 @@ Trial thì quota SSD theo region rất dễ cạn mà không xin tăng được 
 bucket khác, rộng rãi hơn nhiều.
 
 Từ khoảng 1 ngày sau bước này, thực hiện lần kiểm tra 1 lần rằng phí control plane đã được bù
-(xem "Cảnh báo ngân sách" trong Yêu cầu môi trường).
+(xem "Cảnh báo ngân sách" trong mục "Yêu cầu môi trường").
 
 ---
 
@@ -2686,8 +2693,8 @@ Template ([deployment.yaml](https://github.com/tanhutminh/cafe-microservice-proj
   bắt đầu được kiểm tra — chắc chắn hơn việc đoán 1 `initialDelaySeconds` cố định trong lúc JVM
   + Flyway khởi động trên node Spot.
 - `terminationGracePeriodSeconds` không được đặt, nên mỗi pod có mặc định 30s của Kubernetes giữa
-  SIGTERM và SIGKILL; `stop_grace_period: 30s` trong `docker-compose.yml` lấy cùng giá trị, nên
-  hãy đổi chúng cùng lúc.
+  SIGTERM và SIGKILL. `stop_grace_period: 30s` của 6 service backend trong `docker-compose.yml` lấy
+  cùng giá trị, nên hãy đổi chúng cùng lúc.
 - 2 volume pod riêng biệt: `config` (kiểu `configMap`) và `secrets-store` (kiểu `csi`) — không
   thể lồng chung vào 1 volume `projected`, vì `csi` không phải nguồn hợp lệ của `projected`.
   Volume CSI **bắt buộc phải** thực sự được mount (không chỉ khai báo) — 1 volume CSI không
@@ -2767,11 +2774,11 @@ deploy image ứng với commit đang checkout. Trước mọi lần `helm upgra
   miễn cho nó. Các kiểm tra trạng thái repo này chạy trước các kiểm tra môi trường bên dưới, và các
   biến git được kế thừa (`GIT_DIR` và các biến tương tự) bị xóa trước, nên chúng luôn đọc đúng
   checkout này.
-- `helm` trên `PATH` cũ hơn 4.1.1 (xem phần Yêu cầu môi trường), hoặc không báo được phiên bản.
+- `helm` trên `PATH` cũ hơn 4.1.1 (xem mục "Yêu cầu môi trường"), hoặc không báo được phiên bản.
 - `gcloud` trên `PATH` không khởi động được (trên Git Bash cho Windows, hãy đặt `CLOUDSDK_PYTHON`
-  — xem phần Yêu cầu môi trường).
+  — xem mục "Yêu cầu môi trường").
 - kube-context `gke_cafe-microservices_us-central1-a_cafe-cluster` không tồn tại (chạy lệnh
-  `get-credentials` ở phần Yêu cầu môi trường). Mọi lệnh làm việc với cluster đều chỉ định rõ
+  `get-credentials` ở mục "Yêu cầu môi trường"). Mọi lệnh làm việc với cluster đều chỉ định rõ
   context đó, nên 1 lần deploy không bao giờ rơi vào cluster mà context hiện tại đang trỏ tới.
 - không tính được tag của 1 service tại `HEAD` (ví dụ: thư mục `backend/<service>` của nó không có
   trong commit).
@@ -2962,7 +2969,12 @@ Các triệu chứng có thể gặp khi deploy — phần lớn ở lần deplo
 
     Cách sửa: chạy `helm repo update` để tải lại mọi index, rồi chạy lại lệnh vừa fail.
 
-    Để đưa cache ra khỏi `%TEMP%`, đặt `HELM_CACHE_HOME` như ở phần Yêu cầu môi trường, gồm cả bước
+    Nếu `helm repo update` báo không cập nhật được 1 repository, index của repository đó vẫn còn
+    thiếu, và `helm dependency build` vẫn fail. Repository không còn dùng thì xoá bằng
+    `helm repo remove <repo>`; với 1 trong 3 repository thêm ở Bước 3, hãy chạy lại
+    `helm repo update` khi đã truy cập lại được server của nó.
+
+    Để đưa cache ra khỏi `%TEMP%`, đặt `HELM_CACHE_HOME` như ở mục "Yêu cầu môi trường", gồm cả bước
     `helm repo update` ở đó.
 
 ---
@@ -3113,7 +3125,7 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
     jv theo phiên bản, kiểm tra theo sha256 của nó, và schema từ 1 commit cố định của SchemaStore.
     Nó chỉ chạy khi output `dependabot` hoặc `workflow` là true, hoặc khi `workflow_dispatch`.
     GitHub kiểm tra lại file này khi nó vào tới `master`, nên sau khi merge 1 thay đổi của file, hãy
-    xem `Recent update jobs` (ở mục "Dependabot" bên dưới).
+    xem **Recent update jobs** (ở mục "Dependabot" bên dưới).
 
     `check-consistency.test.sh` chạy script trên các fixture tạo từ những file mà script đọc: 1
     fixture giữ nguyên, mỗi fixture còn lại được sửa cho 1 case. Với mỗi chỗ sửa, nó đòi đúng các
@@ -3325,9 +3337,10 @@ thay đổi của `dependabot.yml` vào tới `master`. Nó chỉ đề xuất 1
   số bản minor nhất định của Boot, nên cả 2 được nâng cùng nhau bằng tay. Các train được đánh số
   theo dạng `<year>.<n>`. Train mới trong cùng năm là 1 bản minor, ví dụ 2025.0 lên 2025.1. Train
   của năm mới là 1 bản major, mà rule ở trên đã bỏ qua. Khi nâng bản minor của Boot, hãy đặt luôn
-  các property phiên bản của 9 plugin bị bỏ qua (xem "9 plugin Maven" bên dưới) theo các phiên bản
-  mà bản Boot mới quản lý. Rồi chạy `docker compose build` ở máy trước khi merge. Đây cũng chính là
-  các bước cần làm cho 1 PR Spring Boot của Dependabot (xem "Spring Boot" bên dưới).
+  các property phiên bản của 9 plugin bị bỏ qua (xem "9 plugin Maven" bên dưới) theo giá trị
+  của các property cùng tên trong pom `spring-boot-dependencies` của bản Boot mới. Rồi chạy
+  `docker compose build` ở máy trước khi merge. Đây cũng chính là các bước cần làm cho 1 PR Spring
+  Boot của Dependabot (xem "Spring Boot" bên dưới).
 - **Các bản minor của springdoc** — bảng tương thích trong FAQ của springdoc ghi các bản minor của
   springdoc được build cho từng bản minor của Boot. Khi nâng bản minor của Boot, hãy nâng luôn
   springdoc lên bản minor mới nhất mà bảng đó ghi cho bản minor mới của Boot. Rồi chọn cho
@@ -3350,8 +3363,8 @@ build lại dưới tag hiện tại, Dependabot vẫn có thể đề xuất di
 1 comment `@dependabot ignore` trên PR cũng tạo 1 rule bỏ qua, nhưng GitHub lưu nó ngoài repo, nên
 hãy ưu tiên ghi rule trong `dependabot.yml`.
 
-Dependabot alerts và security update đều đang tắt ở repo này. Có thể bật từng cái ở Settings →
-Advanced Security của repo. `cooldown` chỉ giữ lại các bản cập nhật phiên bản, không giữ lại
+Dependabot alerts và security update đều đang tắt ở repo này. Có thể bật từng cái ở **Settings** →
+**Advanced Security** của repo. `cooldown` chỉ giữ lại các bản cập nhật phiên bản, không giữ lại
 security update. Tài liệu của GitHub nói các rule bỏ qua cũng áp dụng cho security update, trừ
 `update-types`. Source của Dependabot chỉ áp dụng phần `versions` của chúng cho security update,
 và không rule nào ở đây ghi `versions`.
@@ -3359,10 +3372,11 @@ và không rule nào ở đây ghi `versions`.
 1 PR của Dependabot chỉ sửa các file thuộc entry của chính nó, nên 1 số PR cần sửa thêm hoặc
 kiểm tra ở máy trước khi merge. Hãy push các chỗ sửa lên nhánh của PR:
 
-- **Spring Boot** — đặt các property phiên bản của 9 plugin bị bỏ qua theo các phiên bản mà bản Boot
-  mới quản lý. Rồi chạy `docker compose build` ở máy, trên nhánh của PR, trước khi merge. Không kiểm
-  tra nào của PR chạy plugin Maven của Spring Boot (phiên bản của nó là `spring-boot.version`) hay
-  plugin jar và dependency; chỉ bước build image chạy chúng.
+- **Spring Boot** — đặt các property phiên bản của 9 plugin bị bỏ qua theo giá trị của các property
+  cùng tên trong pom `spring-boot-dependencies` của bản Boot mới. Rồi chạy `docker compose build` ở
+  máy, trên nhánh của PR, trước khi merge. Không kiểm tra nào của PR chạy plugin Maven của Spring
+  Boot (phiên bản của nó là `spring-boot.version`) hay plugin jar và dependency; chỉ bước build
+  image chạy chúng.
 - **Image Maven hoặc JRE** — `build-and-push` không bao giờ chạy trên PR, nên hãy chạy
   `docker compose build` ở máy, trên nhánh của PR, trước khi merge. Với bản cập nhật JRE, hãy chạy
   `docker compose up -d --build --wait` thay vào đó; lệnh này fail nếu có container thoát ra hoặc
@@ -3392,9 +3406,9 @@ Dependabot ngừng rebase 1 PR khi nhánh của PR có commit không do Dependab
 kế tiếp (hàng tháng, hoặc khi 1 thay đổi của `dependabot.yml` vào tới `master`), vì lần kiểm tra đó
 có thể đóng 1 PR gộp và mở 1 PR mới thay thế.
 
-Các lần cập nhật gần đây của từng entry và log của chúng nằm ở Insights → Dependency graph →
-Dependabot (`Recent update jobs`). Trang đó cũng có thể có nút `Check for updates`, để chạy 1 lần
-kiểm tra ngay.
+Các lần cập nhật gần đây của từng entry và log của chúng nằm ở **Insights** → **Dependency graph** →
+**Dependabot** (**Recent update jobs**). Trang đó cũng có thể có nút **Check for updates**, để chạy
+1 lần kiểm tra ngay.
 
 Dependabot không cập nhật mọi thứ repo đang pin. Ngoài các bản cập nhật bị bỏ qua ở trên, những
 thứ sau chỉ đổi bằng tay:
@@ -3411,7 +3425,7 @@ thứ sau chỉ đổi bằng tay:
 
 ### Branch protection
 
-GitHub Settings → Branches → thêm rule cho `master`:
+GitHub **Settings** → **Branches** → thêm rule cho `master`:
 
 - **Require a pull request before merging** — xem ghi chú về Spotless ở trên để biết vì sao điều
   này quan trọng, không chỉ là thông lệ tốt chung chung.
@@ -3603,8 +3617,8 @@ liệt kê chúng).
 Làm theo thứ tự ngược lại: `stateless-pool` trước, để các operator và pod hệ thống của GKE có chỗ
 chạy — operator CNPG phải chạy thì mới đánh thức được Postgres — sau đó `stateful-pool`, rồi
 Postgres, rồi các service, inventory-service trước: job saga reconciliation của order-service gửi
-lại ngay lệnh của các order đang dở saga lúc tạm dừng và bỏ cuộc sau vài phút (xem Yêu cầu môi
-trường), nên inventory-service cần đang consume sẵn:
+lại ngay lệnh của các order đang dở saga lúc tạm dừng và bỏ cuộc sau vài phút (xem mục "Yêu cầu môi
+trường"), nên inventory-service cần đang consume sẵn:
 
 ```bash
 gcloud container clusters resize cafe-cluster --node-pool=stateless-pool --num-nodes=1 --zone=us-central1-a --quiet
@@ -3927,10 +3941,10 @@ giữ các message và offset đã commit của các consumer từ sau thời đ
   lệnh đó, và stock bị giữ mà không thuộc order nào — do 1 lệnh release-stock bị mất, hoặc 1 lệnh
   cho 1 order đã mất mà inventory-service chưa consume.
 
-Để khôi phục vào 1 môi trường mới từ 1 bản chép của bucket (xem Yêu cầu môi trường), dựng môi
+Để khôi phục vào 1 môi trường mới từ 1 bản chép của bucket (xem mục "Yêu cầu môi trường"), dựng môi
 trường đó theo tài liệu này, đặt bucket chứa các backup vào `destinationPath` của
-`postgres-backup.yaml` (xem danh sách các tên được ghi cứng vào file của repo trong Yêu cầu môi
-trường). Bản chép nằm trong bucket của 1 project trả phí khác thì dùng được ngay, bỏ qua lệnh
+`postgres-backup.yaml` (xem danh sách các tên được ghi cứng vào file của repo trong mục "Yêu cầu môi
+trường"). Bản chép nằm trong bucket của 1 project trả phí khác thì dùng được ngay, bỏ qua lệnh
 `buckets create` ở Bước 2; bản chép trên máy thì đưa vào bucket mới bằng
 `gcloud storage rsync -r <dir> gs://<new-bucket>`, sau đó `gcloud storage ls gs://<new-bucket>/`
 phải liệt kê các prefix `<serverName>/` ngay ở gốc bucket. Trước lệnh
@@ -4002,7 +4016,7 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | Node pool | Managed node group | 1 tập hợp worker node dùng chung 1 cấu hình (loại máy, đĩa, taint). |
 | Node autoscaling (`--enable-autoscaling`, min 0) | Cluster Autoscaler / Karpenter | Thêm hoặc bớt node theo số pod đang chờ. Autoscaler của GKE có sẵn và cấu hình theo từng node pool; trên EKS bạn thường phải tự cài Cluster Autoscaler hoặc Karpenter. `--no-enable-autoscaling` tắt nó cho từng pool (cần làm trước khi resize pool đó bằng tay). |
 | Node pool resize (`gcloud container clusters resize --node-pool --num-nodes`) | Managed node group desired size (`eksctl scale nodegroup` / `aws eks update-nodegroup-config --scaling-config`) | Đặt số node của 1 node pool bằng tay, có thể về 0 để tạm dừng giữa các buổi làm việc (xem "Tạm dừng và bật lại cluster giữa các buổi làm việc"). GKE khuyến nghị không dùng nó cùng lúc với cluster autoscaler trên cùng 1 pool, nên phải tắt autoscaling trước. Managed node group của EKS cũng scale được về 0; ở đó Cluster Autoscaler đang chạy cũng sẽ giành lại số node đặt bằng tay. |
-| Compute Engine (GKE nodes are Compute Engine VMs) | Amazon EC2 | Dịch vụ VM của GCP. Mọi node GKE Standard đều là 1 VM Compute Engine, nên các dòng cấp node bên dưới (machine type, Spot VM, service account mặc định, metadata server — xem dòng `--workload-metadata` — và access scopes) là khái niệm của Compute Engine, cũng như các khái niệm tương ứng bên EKS thuộc về EC2. API của nó (`compute.googleapis.com`) được bật cùng với API của GKE (xem Yêu cầu môi trường). |
+| Compute Engine (GKE nodes are Compute Engine VMs) | Amazon EC2 | Dịch vụ VM của GCP. Mọi node GKE Standard đều là 1 VM Compute Engine, nên các dòng cấp node bên dưới (machine type, Spot VM, service account mặc định, metadata server — xem dòng `--workload-metadata` — và access scopes) là khái niệm của Compute Engine, cũng như các khái niệm tương ứng bên EKS thuộc về EC2. API của nó (`compute.googleapis.com`) được bật cùng với API của GKE (xem mục "Yêu cầu môi trường"). |
 | Compute Engine machine type (`e2-medium`) | AWS EC2 instance type (e.g. `t3.medium`) | Cách đặt tên/phân loại kích thước khác nhau giữa 2 cloud; `t3.medium` khớp khá sát hình dạng của `e2-medium` — cả 2 đều 2 vCPU/4GB, đều thuộc nhóm burstable/tối ưu chi phí. |
 | GKE node allocatable reservation (1060 mCPU on shared-core E2) | EKS `kube-reserved` (node bootstrap defaults) | Cả 2 đều cắt 1 phần cố định của mỗi node cho thành phần hệ thống. GKE công bố 1 công thức CPU theo bậc dùng chung cho mọi loại máy (6% core đầu tiên, 1% core kế tiếp, 0,5% cho 2 core kế, 0,25% cho phần vượt quá 4 core) và ghi đè bằng mức cố định 1060 mCPU trên các máy E2 shared-core; AMI tối ưu của EKS áp dụng đúng công thức CPU theo bậc đó lúc bootstrap node, không có ngoại lệ nào cho máy shared-core. Chỉ riêng CPU là khớp — phần memory thì mỗi bên tính theo cách khác nhau. Xem phụ lục "các pod hệ thống GKE tự động thêm vào mỗi node". |
 | Spot VM | EC2 Spot Instance | Cùng cơ chế: dùng capacity dư thừa với giá rẻ hơn, có thể bị thu hồi với báo trước ngắn. |
@@ -4011,7 +4025,7 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | PD CSI driver (`pdcsi-node`) + built-in StorageClasses (`standard-rwo` default, `standard`) | EBS CSI driver (EKS add-on) + StorageClasses (legacy in-tree `gp2`, not default on new clusters since EKS 1.30; a `gp3` class — the EBS CSI add-on's optional default, or one you create) | Cấp PersistentVolume từ block storage (dòng Persistent Disk đã nói về các tier đĩa). `standard-rwo` (`pd-balanced`) dùng CSI trực tiếp và bind theo `WaitForFirstConsumer`; `standard` (`pd-standard`) tương ứng với class `gp2` cũ của EKS xét theo provisioner, không phải loại đĩa: cả 2 vẫn mang tên provisioner in-tree (`kubernetes.io/gce-pd`, `kubernetes.io/aws-ebs`), được CSI migration chuyển sang CSI driver. Khác với `gp2` (bind theo `WaitForFirstConsumer`), `standard` bind ngay (`Immediate`). Volume của Kafka và lần tập dượt restore dùng `standard`; mọi class có sẵn đều reclaim `Delete`. GKE cài sẵn driver; trên EKS đây là add-on cần cấu hình IAM riêng. |
 | Workload Identity Federation | IAM Roles for Service Accounts (IRSA) / EKS Pod Identity | Cả 2 đều cho phép 1 pod nhận danh tính IAM của cloud mà không cần static key. IRSA nối qua 1 OIDC provider đăng ký với cluster; EKS Pod Identity (mới hơn) đơn giản hoá cùng ý tưởng đó. Workload pool (`<project>.svc.id.goog`, dùng trong member `serviceAccount:<pool>[ns/ksa]`) là điểm neo tin cậy, giống IAM OIDC provider của IRSA; Pod Identity không có khái niệm tương ứng. GCP tự tạo pool, 1 lần cho mỗi project. |
 | Workload Identity Federation **for external identities** (GitHub Actions OIDC, Step 9) | IAM OIDC identity provider + `AssumeRoleWithWebIdentity` | Cùng cơ chế nền tảng với dòng phía trên, nhưng bên gọi là 1 lần chạy GitHub Actions xác thực qua token OIDC của chính nó, không phải 1 pod Kubernetes — không có thành phần nào theo pod/node, chỉ cần 1 workload identity pool + provider + 1 IAM binding. IAM OIDC identity provider của AWS đóng vai trò điểm neo tin cậy giống pool ở đây. |
-| Security Token Service (`sts.googleapis.com`) + IAM Service Account Credentials API (`iamcredentials.googleapis.com`) | AWS STS (`sts:AssumeRoleWithWebIdentity`) | Các API thực sự thực hiện việc đổi token OIDC lấy access token đứng sau cả 2 dòng Workload Identity Federation ở trên — chỉ cần bật 1 lần cho mỗi project (xem Yêu cầu môi trường). |
+| Security Token Service (`sts.googleapis.com`) + IAM Service Account Credentials API (`iamcredentials.googleapis.com`) | AWS STS (`sts:AssumeRoleWithWebIdentity`) | Các API thực sự thực hiện việc đổi token OIDC lấy access token đứng sau cả 2 dòng Workload Identity Federation ở trên — chỉ cần bật 1 lần cho mỗi project (xem mục "Yêu cầu môi trường"). |
 | `docker login` with username `oauth2accesstoken` and a Workload-Identity-issued access token as the password (Step 9) | `aws ecr get-login-password` | Cả 2 đều biến 1 credential cloud có thời hạn ngắn thành thứ Docker CLI cần để push; GCP tái dùng cơ chế login username/password chung của Docker thay vì 1 lệnh helper riêng. |
 | `gke-metadata-server` | EKS Pod Identity Agent | Pod chạy trên mỗi node, cấp credential Workload Identity cho các pod. Chỉ là tương đương gần nhất: IRSA không cần pod theo node như vậy. |
 | `--workload-metadata=GKE_METADATA` (node pool) | — (no equivalent) | Công tắc theo từng node pool, thay metadata server Compute Engine thô bằng metadata server của Workload Identity; không có nó, pod trên pool đó rơi về dùng service account của chính node. Bật nó trên pool đã tồn tại có hiệu lực ngay với các workload đang chạy ở đó, khiến chúng không còn dùng được service account của node và có thể gây gián đoạn. EKS không cần công tắc cấp node như vậy — IRSA/Pod Identity hoạt động theo từng pod. |
@@ -4030,15 +4044,15 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | Logs Explorer (Cloud Logging's query page; Logging query language fields `textPayload`, `severity`) | Amazon CloudWatch Logs Insights | Nơi tài liệu này tìm log container (xem mục 11 của "Xử lý sự cố khi deploy"). 1 query trong Logs Explorer lọc theo các field của từng log entry, như `textPayload` (nội dung của 1 dòng không phải JSON) và `severity`; Logs Insights truy vấn log group bằng ngôn ngữ riêng dạng pipe (`fields`, `filter`, `sort`, …). GKE gán severity cho mỗi dòng log container không phải JSON theo stream của nó, INFO cho stdout và ERROR cho stderr; CloudWatch Logs không có field severity riêng, và Fluent Bit mà Container Insights chạy trên EKS chỉ ghi lại stream (`stream`: `stdout` hoặc `stderr`). |
 | GCP project | AWS account | Ranh giới cô lập tài nguyên, IAM và bật API; phần billing được gom về 1 billing account riêng (dòng kế tiếp). |
 | Billing account | AWS Organizations management (payer) account | Phương tiện thanh toán mà các project gắn vào, tách rời khỏi bản thân project: credit, quota và các ưu đãi miễn phí được tính theo billing account chứ không theo project — ưu đãi miễn phí của GKE là 1 khoản credit hàng tháng cho mỗi billing account, chỉ bù được phí cluster zonal/Autopilot (xem dòng Zonal cluster). Bên AWS không có sự tách bạch tương ứng dưới cấp account; thay vào đó consolidated billing gom nhiều account về 1 payer account. |
-| Free Trial ($300 credit for 90 days) | AWS Free plan (accounts created since 2025-07-15; legacy 12-month Free Tier for older ones) | Cả 2 đều là gói dùng thử dựa trên credit, có hạn kết thúc cứng. Gói của GCP kết thúc sau 90 ngày hoặc khi tiêu hết $300 (~7.875.000₫); khi đó tài nguyên bị dừng và, nếu không nâng cấp trong 30 ngày, bị xoá vĩnh viễn (xem Yêu cầu môi trường). Free plan của AWS cho $100–200 (~2.625.000–5.250.000₫) credit trong tối đa 6 tháng; khi hết, account bị đóng và AWS giữ dữ liệu 90 ngày: nâng cấp lên gói trả phí trong 90 ngày đó thì lấy lại quyền truy cập, nếu không account cùng tài nguyên bị xoá vĩnh viễn. |
-| Cloud Billing budget (`gcloud billing budgets create` / `update`) | AWS Budgets | Ngưỡng chi tiêu gửi cảnh báo (mặc định qua email); budget của tài liệu này không bao giờ dừng chi tiêu (xem "Cảnh báo ngân sách" trong Yêu cầu môi trường). Spend-cap budget của GCP tạm dừng việc dùng mới của 1 vài dịch vụ tính theo request (như Cloud Run và Gemini API) nhưng không bao giờ dừng VM hay disk đang chạy, nên không dừng được 1 cluster; AWS Budgets tự chạy được Budget Actions (vd áp 1 IAM policy, dừng EC2 instance). Ngoài ra, GCP cần 1 programmatic budget notification (gửi tới 1 topic Pub/Sub) cộng code của chính bạn. |
+| Free Trial ($300 credit for 90 days) | AWS Free plan (accounts created since 2025-07-15; legacy 12-month Free Tier for older ones) | Cả 2 đều là gói dùng thử dựa trên credit, có hạn kết thúc cứng. Gói của GCP kết thúc sau 90 ngày hoặc khi tiêu hết $300 (~7.875.000₫); khi đó tài nguyên bị dừng và, nếu không nâng cấp trong 30 ngày, bị xoá vĩnh viễn (xem mục "Yêu cầu môi trường"). Free plan của AWS cho $100–200 (~2.625.000–5.250.000₫) credit trong tối đa 6 tháng; khi hết, account bị đóng và AWS giữ dữ liệu 90 ngày: nâng cấp lên gói trả phí trong 90 ngày đó thì lấy lại quyền truy cập, nếu không account cùng tài nguyên bị xoá vĩnh viễn. |
+| Cloud Billing budget (`gcloud billing budgets create` / `update`) | AWS Budgets | Ngưỡng chi tiêu gửi cảnh báo (mặc định qua email); budget của tài liệu này không bao giờ dừng chi tiêu (xem "Cảnh báo ngân sách" trong mục "Yêu cầu môi trường"). Spend-cap budget của GCP tạm dừng việc dùng mới của 1 vài dịch vụ tính theo request (như Cloud Run và Gemini API) nhưng không bao giờ dừng VM hay disk đang chạy, nên không dừng được 1 cluster; AWS Budgets tự chạy được Budget Actions (vd áp 1 IAM policy, dừng EC2 instance). Ngoài ra, GCP cần 1 programmatic budget notification (gửi tới 1 topic Pub/Sub) cộng code của chính bạn. |
 | Billing account IAM roles (`roles/billing.admin`, `roles/billing.costsManager`) | IAM policies with AWS Budgets actions (`budgets:ModifyBudget`, `budgets:ViewBudget`) | Cần để tạo, sửa hoặc xoá budget (xem "Cảnh báo ngân sách"). GCP cấp các role này trên billing account, 1 resource tách khỏi project (xem dòng Billing account). AWS không có resource billing riêng: đó là các quyền IAM bình thường trong account sở hữu budget; 1 budget ở management (payer) account có thể theo dõi chi phí của cả organization. |
 | Pub/Sub | Amazon SNS (fan-out) / Amazon SQS (queue) | Tài liệu này không dùng; đây là kênh mà programmatic budget notification được gửi tới. 1 budget của AWS cũng có thể gửi thông báo tới 1 topic SNS. |
 | Cost breakdown report (Console → Billing → Cost breakdown) | AWS Bills page (Billing and Cost Management → Bills) | 1 report billing có sẵn, đi từ chi phí sử dụng (usage cost) qua từng dòng savings ("Free tier usage", "Promotional credits", "Spending-based discounts", …) tới tổng, lọc được theo project, dịch vụ và khoảng thời gian (charge period hoặc billing period); các link của nó mở Reports — biểu đồ chi tiêu tương tác của GCP (tương ứng AWS Cost Explorer) — với cùng bộ lọc. Tài liệu này chỉ dùng nó cho lần kiểm tra 1 lần duy nhất rằng phí control plane của GKE đã được bù (xem "Cảnh báo ngân sách"). Tab Savings của trang Bills bên AWS cũng liệt kê credit, Savings Plans và các khoản giảm giá khác của 1 kỳ billing theo từng loại, mỗi loại có chi tiết theo dịch vụ. |
 | Billing credit types (`PROMOTION`, `FREE_TIER`, `SUSTAINED_USAGE_DISCOUNT`, `DISCOUNT`) | AWS Budgets "Charge type" filter (Credit, Refund, …) | Quyết định budget trừ những credit nào khỏi chi tiêu. GCP chọn được từng loại credit, nhờ vậy budget của tài liệu này trừ free tier của các dịch vụ (`FREE_TIER`), sustained use discount (`SUSTAINED_USAGE_DISCOUNT`) và ưu đãi miễn phí của GKE (nằm ở loại `DISCOUNT`) mà không trừ credit `PROMOTION` của Free Trial; budget của AWS tính hoặc bỏ credit như 1 charge type Credit duy nhất, còn các khoản giảm giá thì qua cost metric được chọn (net unblended và net amortized cost là chi phí sau giảm giá). Sustained use discount không có tương đương bên AWS: Savings Plans và Reserved Instances đều cần cam kết trước. |
 | Organization policy (`iam.automaticIamGrantsForDefaultServiceAccounts`) | AWS Organizations policies (SCPs, declarative policies) | Các ràng buộc đặt ở cấp organization, folder hoặc project, giới hạn cấu hình mà các project bên dưới được phép dùng. Constraint này ngăn GCP tự động cấp role Editor cho các service account mặc định, và được enforce mặc định với các organization tạo từ ngày 3/5/2024 trở đi (xem dòng Compute Engine default service account); Google hiện khuyến nghị constraint chặt hơn `iam.managed.preventPrivilegedBasicRolesForDefaultServiceAccounts`, chặn cả việc cấp Editor hoặc Owner cho chúng về sau. 1 project không thuộc organization nào — như project của tài liệu này — thì không có organization policy, nên service account compute mặc định của nó vẫn giữ role Editor được cấp tự động. Bên AWS, SCP giới hạn quyền mà các account được dùng, còn declarative policy enforce cấu hình dịch vụ; cả 2 đều không có constraint tương đương, vì AWS không tạo role mặc định nào để cấp. |
 | Google Cloud console (Console → Billing) | AWS Management Console (Billing and Cost Management console) | Giao diện web. Tài liệu này chỉ dùng nó cho những gì `gcloud` không hiển thị: số credit và số ngày còn lại của Free Trial (Billing → Overview) và lần kiểm tra 1 lần duy nhất trong report Cost breakdown (xem dòng Cost breakdown report). Các trang Billing của nó hiển thị từng billing account một, lọc được theo project; console Billing and Cost Management của AWS hiển thị chi phí của account đang đăng nhập, hoặc, từ management account của 1 organization, chi phí của mọi member account. |
-| `gcloud` CLI | `aws` CLI + `eksctl` | GCP gộp thao tác cluster vào `gcloud container clusters`; các thao tác riêng cho EKS bên AWS thường cần thêm `eksctl` (hoặc Terraform) cùng với CLI `aws` gốc. Được cài dưới dạng Google Cloud CLI, 1 trong các công cụ Google gộp dưới tên Google Cloud SDK (cùng với các thư viện client) — vì thế mới có thư mục cài đặt `Cloud SDK` và các biến môi trường `CLOUDSDK_*` như `CLOUDSDK_PYTHON` (xem Yêu cầu môi trường); `gke-gcloud-auth-plugin` là 1 trong các component tùy chọn của nó. Nó tự mang theo Python trên Windows và Linux x86_64; trên macOS, installer sẽ cài 1 bản nếu cần. Bên AWS, 1 "SDK" là 1 thư viện client theo từng ngôn ngữ; CLI `aws` được cài riêng. |
+| `gcloud` CLI | `aws` CLI + `eksctl` | GCP gộp thao tác cluster vào `gcloud container clusters`; các thao tác riêng cho EKS bên AWS thường cần thêm `eksctl` (hoặc Terraform) cùng với CLI `aws` gốc. Được cài dưới dạng Google Cloud CLI, 1 trong các công cụ Google gộp dưới tên Google Cloud SDK (cùng với các thư viện client) — vì thế mới có thư mục cài đặt `Cloud SDK` và các biến môi trường `CLOUDSDK_*` như `CLOUDSDK_PYTHON` (xem mục "Yêu cầu môi trường"); `gke-gcloud-auth-plugin` là 1 trong các component tùy chọn của nó. Nó tự mang theo Python trên Windows và Linux x86_64; trên macOS, installer sẽ cài 1 bản nếu cần. Bên AWS, 1 "SDK" là 1 thư viện client theo từng ngôn ngữ; CLI `aws` được cài riêng. |
 | `gcloud services enable` (API enablement) | — (no per-service enablement) | GCP yêu cầu bật API của từng dịch vụ cho mỗi project; các dịch vụ AWS nhìn chung dùng được mà không cần bước bật riêng (vài tính năng, như Region opt-in, vẫn cần opt-in). |
 | `gke-gcloud-auth-plugin` | `aws eks get-token` (via the `aws` CLI) | Plugin exec-credential của kubectl, đổi credential cloud thành token xác thực với cluster. `gcloud container clusters get-credentials` tương ứng với `aws eks update-kubeconfig`. |
 | `netd` + GKE's default (non-Dataplane V2) datapath | `aws-node` (Amazon VPC CNI plugin) | DaemonSet networking riêng của từng cloud, chạy trên mỗi node. `netd` thiết lập pod networking của node — sinh CNI spec cho plugin PTP từ PodCIDR của node và quản lý việc chuyển hướng gói tin trên node; GKE chạy nó khi bật Workload Identity Federation for GKE (bật ở đây), intranode visibility hoặc dual-stack. `aws-node` làm nhiều hơn — nó còn cấp cho pod IP thật trong VPC lấy từ ENI. Lưu ý là không có gì trên cluster này thực thi NetworkPolicy: với cluster không dùng Dataplane V2, việc đó cần `--enable-network-policy`, cờ này cài Calico (`calico-node`) và mặc định tắt. Dataplane V2 của GKE (eBPF/Cilium, không dùng ở đây) mới là tương đồng gần của việc chạy Cilium trên EKS. |
@@ -4064,8 +4078,8 @@ là đặc thù của giới hạn Free Trial đó, không phải khác biệt c
 - Khôi phục Postgres trực tiếp từ đĩa có policy `Retain` mà 1 `Cluster` đã xoá để lại: CNPG dùng
   lại 1 PVC còn sót nếu nó vẫn mang đủ label và annotation của CNPG, nhưng việc tự dựng lại 1 PVC
   như vậy quanh 1 đĩa `Released` không được hướng dẫn ở đây. Hãy khôi phục từ bucket.
-- Backup dữ liệu của Kafka — nó chỉ chứa các message saga đang chuyển giữa các service (xem phần
-  Yêu cầu môi trường để biết mất chúng thì phải sửa tay những gì).
+- Backup dữ liệu của Kafka — nó chỉ chứa các message saga đang chuyển giữa các service (xem mục
+  "Yêu cầu môi trường" để biết mất chúng thì phải sửa tay những gì).
 - Chính sách dọn dẹp Artifact Registry — tag content-hash không bao giờ trùng hay bị ghi đè, nên
   registry chỉ có tăng lên; không có gì ở đây xoá 1 image cũ khi không còn release nào đang deploy
   tham chiếu tới nó nữa. Khi đã bật immutable tags (Bước 9), cleanup policy cũng không xóa được
