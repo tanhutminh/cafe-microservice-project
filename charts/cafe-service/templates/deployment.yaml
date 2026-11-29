@@ -34,8 +34,8 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
-      # The pod spec leaves terminationGracePeriodSeconds at Kubernetes' default, 30s, which
-      # docker-compose.yml's stop_grace_period mirrors.
+      # The pod spec leaves terminationGracePeriodSeconds at Kubernetes' default, 30s.
+      # docker-compose.yml's stop_grace_period for the six backend services mirrors it.
       serviceAccountName: {{ .Values.appName }}
       {{- if .Values.db.enabled }}
       initContainers:
