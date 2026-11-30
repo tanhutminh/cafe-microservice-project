@@ -86,6 +86,7 @@ services:
     stop_grace_period: 30s
     environment:
       KAFKA_NODE_ID: 1
+      CLUSTER_ID: UAEztCqjQ1qTyrkFCrSQ1w
       KAFKA_PROCESS_ROLES: broker,controller
       # PLAINTEXT is for other containers on the compose network (advertised as "kafka");
       # PLAINTEXT_HOST is for services run natively on the host machine (e.g. from an IDE),
@@ -100,9 +101,12 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
     ports:
       - "9092:9092"
       - "9094:9094"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"]
       interval: 10s
@@ -297,3 +301,4 @@ services:
 
 volumes:
   postgres18-data:
+  kafka-data:
