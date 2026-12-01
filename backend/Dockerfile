@@ -48,7 +48,7 @@ RUN mvn -B -q -pl "$SERVICE" -am -Dmaven.test.skip=true package \
  && java -Djarmode=tools -jar application.jar extract --layers --destination /extracted
 
 # Runtime: a JRE only, no JDK or Maven.
-FROM eclipse-temurin:21.0.13_9-jre-alpine@sha256:ac05c3c42b7c2f1a52c9bd52f01041fa1958231b15ebeae7420429cbc5baf474
+FROM eclipse-temurin:21.0.13.1_2-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 # A fixed, numeric non-root user: Kubernetes' runAsNonRoot can only verify a numeric UID.
 RUN addgroup -S -g 10001 app \
  && adduser -S -D -H -u 10001 -G app -h /app -s /sbin/nologin app
