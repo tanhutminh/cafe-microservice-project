@@ -1294,12 +1294,9 @@ enough:
   Dependabot Spring Boot PR (see "Spring Boot" below).
 - **springdoc minor versions** — springdoc's compatibility matrix, in its FAQ, lists the springdoc
   minor versions built for each Boot minor version. When bumping Boot's minor version, also move
-  springdoc to the newest one listed for the new Boot minor version. Then set
-  `swagger-annotations-jakarta.version` to a version no newer than the version of swagger-core that
-  comes with the new springdoc version (see the comment in `backend/pom.xml`).
-- **`swagger-annotations-jakarta`** — it must not be newer than the version of swagger-core that
-  comes with springdoc (see the comment in `backend/pom.xml`). It changes by hand when springdoc's
-  minor version does (see "springdoc minor versions" above).
+  springdoc to the newest one listed for the new Boot minor version. Nothing else changes by hand:
+  springdoc's BOM, which `backend/pom.xml` imports, also sets the version of the OpenAPI annotations
+  that `common-lib` compiles against.
 - **Nine Maven plugins** (clean, compiler, dependency, deploy, enforcer, install, jar, resources,
   surefire) — their versions in `backend/pom.xml` are the ones Spring Boot manages.
 - **Version updates of the `maven` image** — its tag ends in the Java major version
@@ -3343,12 +3340,9 @@ thay đổi của `dependabot.yml` vào tới `master`. Nó chỉ đề xuất 1
   Boot của Dependabot (xem "Spring Boot" bên dưới).
 - **Các bản minor của springdoc** — bảng tương thích trong FAQ của springdoc ghi các bản minor của
   springdoc được build cho từng bản minor của Boot. Khi nâng bản minor của Boot, hãy nâng luôn
-  springdoc lên bản minor mới nhất mà bảng đó ghi cho bản minor mới của Boot. Rồi chọn cho
-  `swagger-annotations-jakarta.version` 1 phiên bản không mới hơn phiên bản của swagger-core đi kèm
-  với bản springdoc mới (xem comment trong `backend/pom.xml`).
-- **`swagger-annotations-jakarta`** — nó không được mới hơn phiên bản của swagger-core đi kèm với
-  springdoc (xem comment trong `backend/pom.xml`). Nó đổi bằng tay khi bản minor của springdoc đổi
-  (xem "Các bản minor của springdoc" ở trên).
+  springdoc lên bản minor mới nhất mà bảng đó ghi cho bản minor mới của Boot. Không cần đổi gì khác
+  bằng tay: BOM của springdoc, mà `backend/pom.xml` import, cũng đặt phiên bản của các annotation
+  OpenAPI mà `common-lib` dùng khi compile.
 - **9 plugin Maven** (clean, compiler, dependency, deploy, enforcer, install, jar, resources,
   surefire) — phiên bản của chúng trong `backend/pom.xml` là các phiên bản mà Spring Boot quản lý.
 - **Các bản cập nhật phiên bản của image `maven`** — tag của nó kết thúc bằng major version của
