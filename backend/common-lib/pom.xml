@@ -42,8 +42,7 @@
       <artifactId>jakarta.validation-api</artifactId>
     </dependency>
     <!-- Provided: common-lib needs the annotations only to compile and doesn't pass them on. At
-         runtime only springdoc reads them, and it brings this same artifact itself. The parent pom
-         imports springdoc's BOM, so common-lib compiles against the version springdoc brings. -->
+         runtime only springdoc reads them, and it brings this same artifact itself. -->
     <dependency>
       <groupId>io.swagger.core.v3</groupId>
       <artifactId>swagger-annotations</artifactId>

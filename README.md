@@ -441,7 +441,7 @@ Modules that opt into the `jacoco-maven-plugin` (declared once in the parent pom
 
 `test` and `validate-manifests` run only when the paths they cover change (as computed by `changes`), or on `workflow_dispatch`; see `docs/gke-cicd-runbook.md`'s Step 9 for the full pipeline, its exact path-based job gating, and the one-time GCP setup it depends on.
 
-[`.github/dependabot.yml`](.github/dependabot.yml) configures Dependabot to open pull requests once a month for newer versions of the actions `backend-ci.yml` uses, the backend's Maven dependencies and the pinned container images in `backend/Dockerfile`, `docker-compose.yml` and the `cafe-service` chart. Major versions are ignored, except for the actions. The "Dependabot" section of `docs/gke-cicd-runbook.md`'s Step 9 lists what else is ignored, what Dependabot does not update, and which of its pull requests need more edits or a local check before merging.
+[`.github/dependabot.yml`](.github/dependabot.yml) configures Dependabot to open pull requests once a month for newer versions of the actions `backend-ci.yml` uses, the backend's Maven dependencies and the pinned container images in `backend/Dockerfile`, `docker-compose.yml` and the `cafe-service` chart. Major versions are ignored, except for the actions. The "Dependabot" section of `docs/gke-cicd-runbook.md`'s Step 9 lists what else is ignored, what Dependabot does not update, and which of its pull requests need more edits or a manual check before merging.
 
 ## Code formatting
 
@@ -944,7 +944,7 @@ Module nào bật `jacoco-maven-plugin` (khai báo 1 lần ở `pluginManagement
 
 `test` và `validate-manifests` chỉ chạy khi các path mà mỗi job phụ trách có thay đổi (theo kết quả của `changes`), hoặc khi chạy `workflow_dispatch`; xem Bước 9 của `docs/gke-cicd-runbook.md` để biết toàn bộ pipeline, cách gating theo path chi tiết, và phần cấu hình GCP 1 lần mà nó cần.
 
-[`.github/dependabot.yml`](.github/dependabot.yml) cấu hình cho Dependabot mỗi tháng 1 lần mở pull request cho phiên bản mới hơn của các action mà `backend-ci.yml` dùng, các dependency Maven của backend và các image container được pin trong `backend/Dockerfile`, `docker-compose.yml` và chart `cafe-service`. Các bản major bị bỏ qua, trừ ở các action. Mục "Dependabot" ở Bước 9 của `docs/gke-cicd-runbook.md` liệt kê những gì khác bị bỏ qua, những gì Dependabot không cập nhật, và pull request nào của nó cần sửa thêm hoặc kiểm tra ở máy trước khi merge.
+[`.github/dependabot.yml`](.github/dependabot.yml) cấu hình cho Dependabot mỗi tháng 1 lần mở pull request cho phiên bản mới hơn của các action mà `backend-ci.yml` dùng, các dependency Maven của backend và các image container được pin trong `backend/Dockerfile`, `docker-compose.yml` và chart `cafe-service`. Các bản major bị bỏ qua, trừ ở các action. Mục "Dependabot" ở Bước 9 của `docs/gke-cicd-runbook.md` liệt kê những gì khác bị bỏ qua, những gì Dependabot không cập nhật, và pull request nào của nó cần sửa thêm hoặc kiểm tra thủ công trước khi merge.
 
 ## Định dạng code (Code formatting)
 
