@@ -1292,14 +1292,12 @@ enough:
   the values of the same-named properties in the new Boot version's `spring-boot-dependencies` pom.
   Then run `docker compose build` locally before merging. These are the same steps as for a
   Dependabot Spring Boot PR (see "Spring Boot" below).
-- **springdoc minor versions** — springdoc's compatibility matrix, in its FAQ, lists the springdoc
-  minor versions built for each Boot minor version. When bumping Boot's minor version, also move
-  springdoc to the newest one listed for the new Boot minor version. Then set
-  `swagger-annotations-jakarta.version` to a version no newer than the version of swagger-core that
-  comes with the new springdoc version (see the comment in `backend/pom.xml`).
-- **`swagger-annotations-jakarta`** — it must not be newer than the version of swagger-core that
-  comes with springdoc (see the comment in `backend/pom.xml`). It changes by hand when springdoc's
-  minor version does (see "springdoc minor versions" above).
+- **springdoc minor versions** — the
+  [compatibility matrix](https://springdoc.org/faq.html#_what_is_the_compatibility_matrix_of_springdoc_openapi_with_spring_boot)
+  in springdoc's FAQ lists the springdoc versions for each Boot minor version. When bumping Boot's
+  minor version, also move springdoc to the newest one listed for the new Boot minor version.
+  Between Boot bumps, look by hand from time to time for a newer version listed for the current Boot
+  minor version.
 - **Nine Maven plugins** (clean, compiler, dependency, deploy, enforcer, install, jar, resources,
   surefire) — their versions in `backend/pom.xml` are the ones Spring Boot manages.
 - **Version updates of the `maven` image** — its tag ends in the Java major version
@@ -1320,14 +1318,20 @@ not security updates. GitHub's docs say the ignore rules apply to security updat
 `update-types`. Dependabot's source applies only their `versions` to security updates, and no
 rule here sets `versions`.
 
-A Dependabot PR edits only the files of its own entries, so some PRs need more edits or a local
-check before merging. Push any edits to the PR's branch:
+Some Dependabot PRs need more edits or a manual check before merging. Push any edits to the PR's
+branch:
 
 - **Spring Boot** — set the nine ignored plugins' version properties to the values of the same-named
   properties in the new Boot version's `spring-boot-dependencies` pom. Then run
   `docker compose build` locally on the PR's branch before merging. No PR check runs the Spring Boot
   Maven plugin (its version is `spring-boot.version`) or the jar and dependency plugins; only the
   image build does.
+- **springdoc** — before merging, check in springdoc's FAQ (the
+  [compatibility matrix](https://springdoc.org/faq.html#_what_is_the_compatibility_matrix_of_springdoc_openapi_with_spring_boot)
+  and the notes below it) that the new version supports the Boot version in `backend/pom.xml`. The
+  version number alone doesn't show this: even a new patch version can be built for a newer Boot
+  minor version. If the new version doesn't support that Boot version, set `springdoc.version` back
+  to its old value, then merge the PR's other updates.
 - **Maven or JRE image** — `build-and-push` never runs on a PR, so run `docker compose build`
   locally on the PR's branch before merging. For a JRE update, run
   `docker compose up -d --build --wait` instead; it fails if a container exits or fails its
@@ -3341,14 +3345,12 @@ thay đổi của `dependabot.yml` vào tới `master`. Nó chỉ đề xuất 1
   của các property cùng tên trong pom `spring-boot-dependencies` của bản Boot mới. Rồi chạy
   `docker compose build` ở máy trước khi merge. Đây cũng chính là các bước cần làm cho 1 PR Spring
   Boot của Dependabot (xem "Spring Boot" bên dưới).
-- **Các bản minor của springdoc** — bảng tương thích trong FAQ của springdoc ghi các bản minor của
-  springdoc được build cho từng bản minor của Boot. Khi nâng bản minor của Boot, hãy nâng luôn
-  springdoc lên bản minor mới nhất mà bảng đó ghi cho bản minor mới của Boot. Rồi chọn cho
-  `swagger-annotations-jakarta.version` 1 phiên bản không mới hơn phiên bản của swagger-core đi kèm
-  với bản springdoc mới (xem comment trong `backend/pom.xml`).
-- **`swagger-annotations-jakarta`** — nó không được mới hơn phiên bản của swagger-core đi kèm với
-  springdoc (xem comment trong `backend/pom.xml`). Nó đổi bằng tay khi bản minor của springdoc đổi
-  (xem "Các bản minor của springdoc" ở trên).
+- **Các bản minor của springdoc** —
+  [bảng tương thích](https://springdoc.org/faq.html#_what_is_the_compatibility_matrix_of_springdoc_openapi_with_spring_boot)
+  trong FAQ của springdoc ghi các bản springdoc cho từng bản minor của Boot. Khi nâng bản minor của
+  Boot, hãy nâng luôn springdoc lên bản mới nhất mà bảng đó ghi cho bản minor mới của Boot. Giữa các
+  lần nâng Boot, thỉnh thoảng hãy tự kiểm tra xem bảng có ghi bản mới hơn cho bản minor hiện tại của
+  Boot không.
 - **9 plugin Maven** (clean, compiler, dependency, deploy, enforcer, install, jar, resources,
   surefire) — phiên bản của chúng trong `backend/pom.xml` là các phiên bản mà Spring Boot quản lý.
 - **Các bản cập nhật phiên bản của image `maven`** — tag của nó kết thúc bằng major version của
@@ -3369,14 +3371,20 @@ security update. Tài liệu của GitHub nói các rule bỏ qua cũng áp dụ
 `update-types`. Source của Dependabot chỉ áp dụng phần `versions` của chúng cho security update,
 và không rule nào ở đây ghi `versions`.
 
-1 PR của Dependabot chỉ sửa các file thuộc entry của chính nó, nên 1 số PR cần sửa thêm hoặc
-kiểm tra ở máy trước khi merge. Hãy push các chỗ sửa lên nhánh của PR:
+1 số PR của Dependabot cần sửa thêm hoặc kiểm tra thủ công trước khi merge. Hãy push các chỗ sửa lên
+nhánh của PR:
 
 - **Spring Boot** — đặt các property phiên bản của 9 plugin bị bỏ qua theo giá trị của các property
   cùng tên trong pom `spring-boot-dependencies` của bản Boot mới. Rồi chạy `docker compose build` ở
   máy, trên nhánh của PR, trước khi merge. Không kiểm tra nào của PR chạy plugin Maven của Spring
   Boot (phiên bản của nó là `spring-boot.version`) hay plugin jar và dependency; chỉ bước build
   image chạy chúng.
+- **springdoc** — trước khi merge, hãy đọc FAQ của springdoc
+  ([bảng tương thích](https://springdoc.org/faq.html#_what_is_the_compatibility_matrix_of_springdoc_openapi_with_spring_boot)
+  và ghi chú bên dưới bảng) để xem bản springdoc mới có hỗ trợ bản Boot ghi trong `backend/pom.xml`
+  không. Không thể chỉ nhìn số phiên bản, vì ngay cả 1 bản patch mới cũng có thể được build cho bản
+  minor mới hơn của Boot. Nếu bản mới không hỗ trợ bản Boot đó, hãy đặt `springdoc.version` về giá
+  trị cũ, rồi merge các bản cập nhật còn lại của PR.
 - **Image Maven hoặc JRE** — `build-and-push` không bao giờ chạy trên PR, nên hãy chạy
   `docker compose build` ở máy, trên nhánh của PR, trước khi merge. Với bản cập nhật JRE, hãy chạy
   `docker compose up -d --build --wait` thay vào đó; lệnh này fail nếu có container thoát ra hoặc
