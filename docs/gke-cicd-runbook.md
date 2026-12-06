@@ -27,7 +27,7 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
 ## Architecture at a glance
 
 - GKE Standard, **zonal** cluster (not regional — the GKE free-tier control-plane fee waiver
-  only covers one zonal cluster per billing account), single `cafe` namespace.
+  only covers one zonal or Autopilot cluster per billing account), single `cafe` namespace.
 - Two node pools: `stateful-pool` (on-demand, tainted `workload=stateful:NoSchedule`, hosts
   Postgres + Kafka) and `stateless-pool` (Spot, autoscaling min 0, hosts everything else).
 - **CloudNativePG** (Postgres operator), the **Barman Cloud Plugin** (backups to GCS) and
@@ -101,27 +101,19 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
 - `git` and `sha256sum` on your `PATH` — `scripts/deploy.sh` checks the repo state with git, and
   `scripts/image-tag.sh` hashes with `sha256sum` (Git Bash ships both; macOS before 15 (Sequoia)
   lacks `sha256sum`).
-- A GCP project with billing enabled. This guide's project runs on a **Free Trial** billing
-  account, which ends on **2026-12-08** or once its $300 (~7,875,000₫) credit is spent, whichever
-  comes first (Console → **Billing** → **Overview**, **Free credit**, shows the days and credit
-  left). When it ends, every resource is stopped; unless the billing account is upgraded within the
-  following 30-day grace period, everything in the project is permanently deleted: the cluster with
-  its persistent disks (Postgres's and Kafka's data), the GCS backup bucket, Secret Manager,
-  Artifact Registry and the IAM and Workload Identity setup. Upgrading during the grace period means
-  you *might* be able to recover them; Google doesn't promise it. Before the end date, either
-  upgrade the billing account to a paid one (unused credit is kept until its own expiry) or copy the
-  whole backup bucket out of the project — to a bucket in a project on a different, paid billing
-  account, or with `gcloud storage rsync -r gs://cafe-microservices-cafe-pg-backups <dir>`. Copy
-  every prefix, since a recovery moves the backups under a new one, and base backups and WAL
-  together, since one is useless without the other; restoring from either copy is covered at the end
-  of "Recovering after losing the Postgres cluster". The bucket holds only Postgres's data; see the
-  next bullet for Kafka's.
-- Kafka's data has no backup: it only carries saga messages in transit, and losing it loses those
-  not yet consumed. order-service's saga reconciliation re-sends the command of an order left
-  waiting on a reserve or commit reply, but only 3 times, a minute or so apart, and re-sends made
-  while Kafka is down count too. After that it puts the order back to OPEN or CONFIRMED; stock
-  inventory-service had already reserved or deducted for it stays so, as does stock a lost
-  release-stock command should have freed, until corrected by hand.
+- A GCP project on a paid billing account. Usage beyond the Free Tier is charged, so pause the
+  cluster between sessions and set up the budget alert below. A Free Trial account also works. The
+  trial ends after 90 days, or earlier if its $300 (~7,875,000₫) credit runs out, so upgrade the
+  account before then. Without an upgrade, all resources are stopped when the trial ends and
+  permanently deleted 30 days later. Upgrading within those 30 days might recover them, but Google
+  doesn't promise it.
+- Postgres is backed up to a GCS bucket (see "Restoring Postgres from a backup"), but Kafka's data
+  has no backup: it only carries saga messages in transit, and losing it loses those not yet
+  consumed. order-service's saga reconciliation re-sends the command of an order left waiting on a
+  reserve or commit reply, but only 3 times, a minute or so apart, and re-sends made while Kafka is
+  down count too. After that it puts the order back to OPEN or CONFIRMED; stock inventory-service
+  had already reserved or deducted for it stays so, as does stock a lost release-stock command
+  should have freed, until corrected by hand.
 - Run every command from the repo root — paths like `k8s/data-layer/` and `charts/cafe` are
   relative to it.
 - Decide your project ID, cluster name/zone, and Postgres backup bucket name up front. They are also
@@ -158,8 +150,8 @@ A Cloud Billing budget emails the billing account's administrators and users whe
 a threshold. It only alerts — it never caps or stops spending — but its low thresholds are the
 cheap guard against a cluster left running between sessions. Creating, updating or deleting one
 needs the Billing Account Administrator or Billing Account Costs Manager role. Its APIs are called
-through the project `gcloud config` points at, so they are enabled there. Run this section's blocks
-in the same shell, the last one (the update block) only for a budget that already exists:
+through the project `gcloud config` points at, so they are enabled there. Run this section's two
+blocks in the same shell:
 
 ```bash
 gcloud services enable cloudbilling.googleapis.com billingbudgets.googleapis.com
@@ -168,90 +160,52 @@ billing_account="${billing_account#billingAccounts/}"
 gcloud billing accounts describe "$billing_account" --format='value(currencyCode)'
 ```
 
-The last command prints the account's currency; `--budget-amount` must use it. With the default
-credit treatment a budget counts spend *after* credits, which on a Free Trial stays near 0 until
-the credit runs out, so the budget would never fire. Instead the budget subtracts only the credit
-types listed in `--filter-credit-types`: `FREE_TIER` (services' free usage tiers);
-`SUSTAINED_USAGE_DISCOUNT` (E2 and Spot nodes get none, so this changes nothing here; it is listed
-so the budget still measures only the trial credit if another machine type is used); and
-`DISCOUNT`, which Google documents as contractual spending-based discounts but which also carries
-GKE's free tier, the offset for the zonal cluster's control-plane fee (see the one-time check below
-the create block). `PROMOTION` credits, the Free Trial's $300 (~7,875,000₫), stay counted as
-spend, so the budget measures how fast the trial credit is used.
+The last command prints the account's currency, which the budget amount in the next block must use.
+If it isn't USD, replace `20USD` there with the equivalent whole amount (gcloud misreads decimals:
+`92.5EUR` becomes 92.000000005 EUR).
 
-Spend is counted from the 1st of each month (Pacific Time) and shows up in billing hours to about a
-day after the usage, so each alert means "this month's spend so far has crossed this amount". The
-thresholds are fractions of the $100 (~2,625,000₫) budget and give two signals:
+The budget sends an alert when the month's spend reaches $5, $10 and $20 (~131,250₫, ~262,500₫ and
+~525,000₫), and when it is forecast to reach $20. Spend is counted from the 1st of each month
+(Pacific Time), and shows up in billing between a few hours and about a day after the usage.
 
-- $10, $20 and $40 (~262,500₫, ~525,000₫ and ~1,050,000₫): a cluster left running. With both pools
-  up, the cluster costs roughly $2.2–2.8 (~58,000–74,000₫) a day, so round-the-clock running alone
-  reaches them after about 4, 7–9 and 14–18 days (estimated from node and disk list prices, not
-  from the bill). A paused cluster's disks, bucket, registry and secrets cost about $1 (~26,000₫) a
-  month, so pausing alone never crosses them, but a month's sessions do: if an alert arrives
-  sooner than the hours you've run the cluster would explain, check that both pools are at 0 nodes
-  (the last command under "Pausing").
-- $50, $90 and $100 (~1,312,500₫, ~2,362,500₫ and ~2,625,000₫), and the forecasted $100: the
-  trial's pace. $100 a month is about the pace that uses up $300 (~7,875,000₫) in the trial's 90
-  days, so the forecasted alert means "on pace to run out early":
+With all six services deployed, the cluster settles at one `stateful-pool` node and about four
+`stateless-pool` nodes, which costs roughly $3.7 (~97,000₫) a day at list prices. If the cluster is
+left running, its cost reaches the three amounts after about 1.4, 2.7 and 5.4 days. While it is
+paused, its disks, secrets, backups and images still cost about $1 to $2 (~26,000₫ to ~53,000₫) a
+month, depending on how many images are stored.
+
+The budget counts spend after credits, so no alert is sent while Free Trial credit covers the usage,
+even after an upgrade to a paid account. The Google Cloud console shows the credit and days left
+under **Billing** → **Overview**, so watch them there while the credit lasts.
+
+Create the budget:
 
 ```bash
 budgets="$(gcloud billing budgets list --billing-account="${billing_account:?run the block above in this shell first}" --filter='displayName="cafe-microservices monthly"' --format='value(name)')" &&
   { [[ -z $budgets ]] || { echo "a budget named cafe-microservices monthly already exists: $budgets (see the notes after this block)" >&2; false; }; } &&
   gcloud billing budgets create --billing-account="$billing_account" \
     --display-name="cafe-microservices monthly" \
-    --budget-amount=100USD --calendar-period=month \
+    --budget-amount=20USD --calendar-period=month \
     --filter-projects=projects/cafe-microservices \
-    --credit-types-treatment=include-specified-credits \
-    --filter-credit-types=FREE_TIER,SUSTAINED_USAGE_DISCOUNT,DISCOUNT \
-    --threshold-rule=percent=0.1 --threshold-rule=percent=0.2 --threshold-rule=percent=0.4 \
-    --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 \
+    --threshold-rule=percent=0.25 --threshold-rule=percent=0.5 --threshold-rule=percent=1.0 \
     --threshold-rule=percent=1.0,basis=forecasted-spend
 ```
 
-If the account's currency isn't USD, replace `100USD` with the equivalent whole amount in that
-currency (gcloud misreads decimals: `92.5EUR` becomes 92.000000005 EUR). If the block stops because
-a budget with this name already exists, keep that one — a second would send every alert twice —
-and bring it in line with the update block below; if it prints more than one name, first delete
-all but one with `gcloud billing budgets delete` and rerun the block.
+If the block stops because budgets with this name already exist, delete each one listed in the error
+with `gcloud billing budgets delete <name>`, then rerun the block.
 
-Check once, a day or more after Step 1 has created the cluster, in Console → **Billing** → **Cost
-breakdown**, that the control-plane fee is offset: filter to this project and the Kubernetes Engine
-service, and set **Time range** to **Charge period**, covering days the cluster existed (the
-default, **Billing period**, only lists months already invoiced). The budget already subtracts the
-credit types on three of the report's lines: "Free tier usage" (`FREE_TIER`), "Sustained use
-discounts" (`SUSTAINED_USAGE_DISCOUNT`) and "Spending-based discounts" (`DISCOUNT`). Any part offset
-by "Promotional credits" (`PROMOTION`) is a fee that GKE's free tier didn't waive, such as a second
-or regional cluster's; the trial credit pays it and the budget correctly counts it, so don't add
-`PROMOTION`. If the offset shows under another line, add that line's credit type to
-`--filter-credit-types` in the create and update blocks and run the update block (after rerunning
-this section's first two blocks; the create block then stops and prints the budget's name). An
-offset the budget doesn't subtract — including one under "Others", a line with no credit type —
-makes it count the cluster's ~$73 (~1,900,000₫) monthly control-plane fee as spend, so its low
-thresholds fire even while the cluster is paused.
+While it runs, the cluster costs about $0.15 (~4,000₫) an hour. If an alert comes sooner than the
+hours you've run it would explain, first check that it wasn't left running: while it is paused,
+`gcloud compute instances list --filter="name~^gke-cafe-cluster-"` lists no instances. Next, check
+that the billing account has no second cluster, because GKE's free tier covers the control-plane fee
+of only one. `$billing_account` comes from this section's first block, so in a new shell, rerun that
+block first. Then list the account's projects with
+`gcloud billing projects list --billing-account="$billing_account"`, and run
+`gcloud container clusters list --project=<project>` for each of them. If the command offers to
+enable the Kubernetes Engine API, answer N: that project has no cluster.
 
-For an existing budget, this block sets every value the create block sets except the display name:
-the amount, period, credit treatment, project and credit-type lists and threshold rules, the lists
-and rules replaced rather than merged. Everything else stays as it is, including the display name,
-notification settings and any filter the create block doesn't set, such as services or labels;
-the describe at the end prints the result. Replace `100USD` as above, but keep the currency code:
-the API rejects a code that differs from the budget's currency, while a bare number is accepted
-and read in that currency unchecked. Update's `--help` describes `percent` as an integer from 0 to
-100, but it sets the same field as create's `--threshold-rule`, so it takes the same fractions
-(0.1 is 10%):
-
-```bash
-[[ ${budgets:?no existing budget found by the block above: run it in this shell first, and use this block only if it stopped} != *$'\n'* ]] || { echo "more than one budget named cafe-microservices monthly: $budgets (see the notes after the create block)" >&2; false; } &&
-  gcloud billing budgets update "$budgets" \
-    --budget-amount=100USD --calendar-period=month \
-    --filter-projects=projects/cafe-microservices \
-    --credit-types-treatment=include-specified-credits \
-    --filter-credit-types=FREE_TIER,SUSTAINED_USAGE_DISCOUNT,DISCOUNT \
-    --clear-threshold-rules \
-    --add-threshold-rule=percent=0.1 --add-threshold-rule=percent=0.2 --add-threshold-rule=percent=0.4 \
-    --add-threshold-rule=percent=0.5 --add-threshold-rule=percent=0.9 --add-threshold-rule=percent=1.0 \
-    --add-threshold-rule=percent=1.0,basis=forecasted-spend &&
-  gcloud billing budgets describe "$budgets"
-```
+If neither check explains the alert, open **Billing** → **Reports** in the Google Cloud console,
+filter it to this project and group it by SKU to see what is being charged.
 
 ---
 
@@ -302,12 +256,8 @@ gcloud container node-pools create stateless-pool \
 gcloud container node-pools delete default-pool --cluster=cafe-cluster --zone=us-central1-a --quiet
 ```
 
-`pd-standard` over `pd-balanced`/SSD for `stateless-pool`: cheaper, and on a Free Trial project
-SSD-family regional quota is easy to exhaust with no way to request an increase — `pd-standard`
-draws from a much larger, separate quota bucket.
-
-A day or more after this step, do the one-time check that the control-plane fee is offset (see
-"Budget alert" under Prerequisites).
+`stateless-pool` uses `pd-standard`, which costs less than half as much as `pd-balanced`: $0.04
+(~1,050₫) instead of $0.10 (~2,625₫) per GB a month.
 
 ---
 
@@ -738,9 +688,10 @@ deploys the images for the checked-out commit. Before any `helm upgrade` it abor
   commit no CI run built (e.g. one inside a merged branch) — deploy a commit CI built, such as
   `master`'s tip or a merge commit — or `master`'s `backend-ci` run for it is still running or
   failed (wait, or fix it); if `master` has that content but no run built it, a
-  `workflow_dispatch` run of `backend-ci` on `master` builds it. The check runs with your own
-  gcloud credentials; the cluster's nodes pull with their own service account, granted
-  `roles/artifactregistry.reader` in Step 9's GCP setup.
+  `workflow_dispatch` run of `backend-ci` on `master` builds it. The image may also have been
+  removed as an old image (see "Removing old images"); in that case, deploy `master`'s tip. The
+  check runs with your own gcloud credentials; the cluster's nodes pull with their own service
+  account, granted `roles/artifactregistry.reader` in Step 9's GCP setup.
 
 Otherwise it runs `helm dependency build --skip-refresh` (so the packaged `cafe-service` subchart
 always matches `charts/cafe-service`), then `helm upgrade --install` with
@@ -951,8 +902,8 @@ WIF_PROVIDER=github-actions-provider
 GH_REPO=tanhutminh/cafe-microservice-project
 
 # The registry the workflow pushes to. --immutable-tags: a pushed content-hash tag can never be
-# moved to a different image, so what deploy.sh checked is what the nodes pull. It also means a
-# tagged image can't be deleted or untagged - turn immutability off first if you ever must.
+# moved to a different image, so what deploy.sh checked is what the nodes pull. A tagged image can't
+# be deleted or untagged either (see "Removing old images").
 gcloud artifacts repositories create "$AR_REPO" \
   --repository-format=docker --location="$REGION" --project="$PROJECT_ID" \
   --description="Backend service images" --immutable-tags
@@ -962,6 +913,13 @@ gcloud artifacts repositories update "$AR_REPO" \
   --location="$REGION" --project="$PROJECT_ID" --immutable-tags
 gcloud artifacts repositories describe "$AR_REPO" \
   --location="$REGION" --project="$PROJECT_ID" --format='value(dockerConfig.immutableTags)'
+
+# Deleting an image removes only its tag and index; its 2 manifests stay behind, untagged. This
+# policy deletes untagged manifests older than 7 days that no index references.
+gcloud artifacts repositories set-cleanup-policies "$AR_REPO" \
+  --location="$REGION" --project="$PROJECT_ID" --policy=- --no-dry-run <<'EOF'
+[{"name": "delete-untagged", "action": {"type": "Delete"}, "condition": {"tagState": "untagged", "olderThan": "7d"}}]
+EOF
 
 # Nodes need to pull from it. A node pool with no --service-account set at creation uses the
 # Compute Engine default SA - `gcloud container node-pools describe ... --format="value(config.serviceAccount)"`
@@ -1420,6 +1378,55 @@ whose content actually changed (or all 6, if `common-lib`, the parent pom or `ba
 changed), and one to `scripts/image-tag.sh` that changes the tags it computes, e.g. a `salt`
 bump, rebuilds all 6 — see Step 8 to deploy it (`scripts/deploy.sh`).
 
+### Removing old images
+
+The registry grows by roughly 1.5 GB a month, mostly from dependency and base-image updates. The
+first 0.5 GB is free, and storage beyond it costs $0.10 (~2,625₫) per GB a month. Check the current
+size with
+`gcloud artifacts repositories describe cafe-images --location=us-central1 --project=cafe-microservices`,
+and remove old images once it passes about 10 GB, which costs about $1 (~26,000₫) a month.
+
+This block only lists the images to remove, and works even while the cluster is paused. It leaves
+out each service's 5 newest images. Images that a ReplicaSet still references are left out too,
+because resuming the cluster or rolling back can pull them again:
+
+```bash
+old_images=""
+used=$(kubectl get replicaset -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.items[*].spec.template.spec.containers[*].image}') &&
+  { [[ -n $used ]] || { echo "no ReplicaSet found in the cafe namespace: deploy first (Step 8)" >&2; false; }; } &&
+  old_images=$(gcloud artifacts docker images list us-central1-docker.pkg.dev/cafe-microservices/cafe-images --include-tags --filter='tags:*' --sort-by=~createTime --format='value(package,tags)' |
+    tr -d '\r' | awk -v used="$used" '++count[$1] > 5 && !index(used, $1 ":" $2) {print $1 ":" $2}') &&
+  printf '%s\n' "$old_images"
+```
+
+Read the list before going on: a deletion can't be undone, and `deploy.sh` refuses to deploy a
+commit if any of its images is gone.
+
+Run the next block in the same shell. It turns immutable tags off, because a tagged image can't be
+deleted while they are on, then deletes the listed images and turns immutable tags back on. Don't
+merge or deploy from the moment you run the listing block until this one finishes; if you have,
+rerun the listing block first:
+
+```bash
+[[ -n ${old_images:?nothing to delete, or the block above has not run in this shell} ]] &&
+  gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --no-immutable-tags &&
+  for image in $old_images; do gcloud artifacts docker images delete "$image" --quiet; done
+gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --immutable-tags
+gcloud artifacts repositories describe cafe-images --location=us-central1 --project=cafe-microservices --format='value(dockerConfig.immutableTags)'
+```
+
+The last command must print `True`. If it doesn't, rerun the last two commands.
+
+The block deletes only each image's tag and index (the list of its manifests). The rest of the image
+stays in the registry as manifests, so the registry doesn't shrink right away. The cleanup policy
+set in "GCP setup" deletes those manifests within about a day if they are older than 7 days, or
+about a day after they reach that age if not. Only then is the space freed.
+
+To check that the policy is set, run
+`gcloud artifacts repositories list-cleanup-policies cafe-images --location=us-central1 --project=cafe-microservices`.
+If `delete-untagged` isn't in its output, run the `set-cleanup-policies` command from "GCP setup",
+after setting that block's variables.
+
 ## Pausing and resuming the cluster between sessions
 
 Nothing here needs to run around the clock, so between work sessions both node pools can go down to
@@ -1570,6 +1577,10 @@ you delete them
 (`kubectl get backup.postgresql.cnpg.io -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster`
 lists them).
 
+If you keep a copy of the backup bucket outside the project (see the end of "Recovering after losing
+the Postgres cluster"), refresh it now by rerunning its `gcloud storage rsync` command: the pause's
+backup has completed, so the copy includes it.
+
 ### Resuming
 
 In reverse: `stateless-pool` first, so the operators and GKE's system pods have somewhere to run —
@@ -1667,6 +1678,9 @@ for: while Postgres runs, at most the WAL not yet archived, which CNPG closes an
 every 5 minutes (`archive_timeout`); across a pause, nothing, since the pause starts with a
 completed backup. How long a restore takes — what a *recovery time objective* (RTO) sets a limit
 for — is what the rehearsal below measures.
+
+If the project is lost, the bucket is lost too, so also keep a copy outside the project (see the end
+of "Recovering after losing the Postgres cluster").
 
 ### Rehearsing a restore
 
@@ -1899,21 +1913,36 @@ the messages and the consumers' committed offsets from after it:
   it does consume its commands, and stock reserved for no order — through a lost release-stock
   command, or a command for a lost order that inventory-service hadn't consumed yet.
 
-To recover into a new environment from a copy of the bucket (see Prerequisites), set it up with
-this guide, putting the bucket that holds the backups into `postgres-backup.yaml`'s
-`destinationPath` (see Prerequisites' list of names baked into repo files). A copy in another
-paid project's bucket can be used as it is, skipping Step 2's `buckets create`; a local copy goes
-into the new bucket with `gcloud storage rsync -r <dir> gs://<new-bucket>`, after which
+If the project itself is lost, the backup bucket goes with it, and only a copy outside the project
+remains. Make one in advance with
+`gcloud storage rsync -r gs://cafe-microservices-cafe-pg-backups <copy>`, where `<copy>` is a local
+directory or, for an existing bucket in another project, `gs://<bucket>`. Copy the whole bucket:
+base backups and WAL are unusable without each other, and new backups go under a new prefix after
+each recovery.
+
+If you copy to a bucket, that bucket's project must be on a different, paid billing account. Closing
+a billing account stops every project on it, so a copy on the same account could be lost together
+with the original.
+
+A copy can only restore what was backed up when it was made, so rerun the command regularly, for
+example in each pause, once its backup has completed. A rerun transfers only what is new.
+
+To recover into a new environment from such a copy, set that environment up with this guide, putting
+the bucket that holds the backups into `postgres-backup.yaml`'s `destinationPath` (see
+Prerequisites' list of names baked into repo files). A copy in another project's bucket can be used
+as it is, skipping Step 2's `buckets create`; a local copy goes into the new bucket with
+`gcloud storage rsync -r <copy> gs://<new-bucket>`, after which
 `gcloud storage ls gs://<new-bucket>/` must list the `<serverName>/` prefixes at the bucket's root.
 Before Step 6's `kubectl apply -f k8s/data-layer/`, make step 2's edit to `postgres-cluster.yaml`,
-so the new Cluster restores from the bucket instead of running `initdb`. After that apply, run step
-2's waits, step 3 and step 4, then carry on from Step 7; this section's intro doesn't apply, since
-no service runs yet and Step 8 starts them. Kafka there starts empty, so every message sent but not
-yet consumed at the point Postgres goes back to is lost, whether or not the old Kafka delivered it
-later; otherwise the bullets above apply. Step 8's `deploy.sh` starts all six services at once, so
-if inventory-service comes up a few minutes after order-service, order-service's saga
-reconciliation can give up on orders restored mid-saga before inventory-service answers; then check
-for stock to correct by hand, as the last bullet above describes.
+so the new Cluster restores from the bucket instead of running `initdb`. To pick the new
+`serverName`, list the bucket that holds the backups instead of the one named in step 2. After that
+apply, run step 2's waits, step 3 and step 4, then carry on from Step 7; this section's intro
+doesn't apply, since no service runs yet and Step 8 starts them. Kafka there starts empty, so every
+message sent but not yet consumed at the point Postgres goes back to is lost, whether or not the old
+Kafka delivered it later; otherwise the bullets above apply. Step 8's `deploy.sh` starts all six
+services at once, so if inventory-service comes up a few minutes after order-service,
+order-service's saga reconciliation can give up on orders restored mid-saga before inventory-service
+answers; then check for stock to correct by hand, as the last bullet above describes.
 
 ---
 
@@ -1970,7 +1999,7 @@ the Notes column for where the mapping breaks down.
 | GKE (Google Kubernetes Engine) | EKS (Elastic Kubernetes Service) | Managed Kubernetes control plane. |
 | GKE Standard mode | EKS with self-managed/managed node groups | GKE Autopilot's closer AWS analogue is EKS with Fargate profiles, not used in this guide. |
 | Zone (`us-central1-a`) / region (`us-central1`) | Availability Zone / Region | A zone is one failure domain inside a region, like an AWS AZ. The names work differently, though: AWS maps physical AZs to names randomly per account, so `us-east-1a` can be a different physical AZ in another account (AZ IDs such as `use1-az1` are the stable identity); GCP documents no such per-project remapping of zone names. `--zone=` pins the cluster and node pools here; `--location=` sets the GCS bucket's region. |
-| Zonal cluster | — (EKS has no zonal/regional tier) | EKS's control plane is always multi-AZ within a region, and billed at ~$0.10/hr (~2,625₫/hr) for a standard-support Kubernetes version, with no free-tier waiver — unlike GKE, which waives this fee for one zonal cluster per billing account (a real cost-design factor, see "Architecture at a glance"). |
+| Zonal cluster | — (EKS has no zonal/regional tier) | EKS's control plane is always multi-AZ within a region, and billed at ~$0.10/hr (~2,625₫/hr) for a standard-support Kubernetes version, with no free-tier waiver — unlike GKE, which waives this fee for one zonal or Autopilot cluster per billing account (a real cost-design factor, see "Architecture at a glance"). |
 | Node pool | Managed node group | A set of worker nodes sharing one config (machine/instance type, disk, taints). |
 | Node autoscaling (`--enable-autoscaling`, min 0) | Cluster Autoscaler / Karpenter | Adds or removes nodes based on pending pods. GKE's autoscaler is built in and configured per node pool; on EKS you typically install Cluster Autoscaler or Karpenter yourself. `--no-enable-autoscaling` turns it off per pool (needed before resizing that pool by hand). |
 | Node pool resize (`gcloud container clusters resize --node-pool --num-nodes`) | Managed node group desired size (`eksctl scale nodegroup` / `aws eks update-nodegroup-config --scaling-config`) | Sets a node pool's node count by hand, down to 0 to pause between sessions (see "Pausing and resuming the cluster between sessions"). GKE's guidance is not to mix it with the cluster autoscaler on the same pool, so autoscaling is turned off first. EKS managed node groups can also be scaled to 0; there too, a running Cluster Autoscaler would fight a manual size. |
@@ -1996,20 +2025,21 @@ the Notes column for where the mapping breaks down.
 | Google Cloud Storage (GCS) bucket | S3 bucket | Object storage — here, where CNPG's Barman Cloud Plugin archives Postgres WAL/backups (the plugin supports S3 natively too). Restoring from it (CNPG `bootstrap.recovery`, see "Restoring Postgres from a backup") works like an RDS point-in-time restore: both always build a new instance from the backups instead of overwriting the existing one. Copying a bucket to another bucket or a local directory, or back (`gcloud storage rsync -r`), corresponds to `aws s3 sync`, which recurses by default; `gcloud storage ls` and `gcloud storage rm --recursive` correspond to `aws s3 ls` and `aws s3 rm --recursive`. |
 | Artifact Registry | Elastic Container Registry (ECR) | Container image registry holding the 6 service images Step 9's CI pipeline builds and pushes. |
 | Artifact Registry immutable tags (`--immutable-tags`) | ECR tag immutability (`imageTagMutability: IMMUTABLE`) | Both refuse a push that would move an existing tag to a different image. Artifact Registry goes further: a tagged image can't be deleted or untagged (by hand or by a cleanup policy) while the setting is on, whereas ECR still lets you delete images and expire them with lifecycle policies. |
+| Artifact Registry cleanup policy (`set-cleanup-policies`) | ECR lifecycle policy | Both delete images automatically by tag state, age or count. This guide's policy deletes only untagged manifests that no index references, once they are older than 7 days; tagged images are removed by hand (see "Removing old images"). |
 | Access scopes (node pool / VM: `cloud-platform`, `devstorage.read_only`) | — (no direct equivalent) | Legacy per-VM OAuth scopes that cap what the attached service account can do on top of its IAM roles; pulling from Artifact Registry needs `devstorage.read_only` or `cloud-platform` (the latter defers entirely to IAM). The closest AWS cap is an IAM permissions boundary, set on the role rather than per instance. |
 | Google Managed Prometheus (GMP) | Amazon Managed Service for Prometheus (AMP) | Managed Prometheus-compatible metrics collection, enabled by default on a new GKE Standard cluster. Its `gmp-operator` and per-node `collector` pods run in `gmp-system`. |
 | Cloud Monitoring / Cloud Logging | Amazon CloudWatch (metrics / Logs) | The managed metric and log stores that `gke-metrics-agent`, `fluentbit-gke` and `event-exporter-gke` write to. On EKS, sending node/pod metrics and container logs to CloudWatch is opt-in (Container Insights / the CloudWatch Observability add-on). |
 | Logs Explorer (Cloud Logging's query page; Logging query language fields `textPayload`, `severity`) | Amazon CloudWatch Logs Insights | Where this guide searches container logs (see "Troubleshooting deploys", item 11). A Logs Explorer query filters on the fields of each log entry, such as `textPayload` (the text of a non-JSON line) and `severity`; Logs Insights queries log groups in its own pipe-based language (`fields`, `filter`, `sort`, …). GKE gives each non-JSON container log line a severity from its stream, INFO for stdout and ERROR for stderr; CloudWatch Logs has no severity field of its own, and the Fluent Bit that Container Insights runs on EKS records only the stream (`stream`: `stdout` or `stderr`). |
 | GCP project | AWS account | The resource-isolation, IAM and API-enablement boundary; billing rolls up to a separate billing account (next row). |
-| Billing account | AWS Organizations management (payer) account | The payment instrument projects attach to, separate from the projects themselves: credits, quota and free-tier allowances are counted per billing account, not per project — GKE's free tier is a monthly credit per billing account that only offsets zonal/Autopilot cluster fees (see the Zonal cluster row). AWS has no equivalent split below the account; consolidated billing instead rolls several accounts up under one payer account. |
-| Free Trial ($300 credit for 90 days) | AWS Free plan (accounts created since 2025-07-15; legacy 12-month Free Tier for older ones) | Both are credit-based trials with a hard end. GCP's ends at 90 days or when the $300 (~7,875,000₫) is spent; resources are then stopped and, without an upgrade within 30 days, permanently deleted (see Prerequisites). AWS's Free plan gives $100–200 (~2,625,000–5,250,000₫) of credits for up to 6 months; when it ends, the account is closed and AWS keeps its content for 90 days: upgrading to a paid plan within them restores access, otherwise the account and its resources are permanently deleted. |
-| Cloud Billing budget (`gcloud billing budgets create` / `update`) | AWS Budgets | Spend thresholds that send alerts (email by default); this guide's budget never stops spending (see "Budget alert" under Prerequisites). GCP's spend-cap budgets pause new usage of a few request-based services (such as Cloud Run and the Gemini API) but never running VMs or disks, so they can't stop a cluster; AWS Budgets can run Budget Actions automatically (e.g. apply an IAM policy, stop EC2 instances). Otherwise GCP needs a programmatic budget notification (to a Pub/Sub topic) plus your own code. |
+| Billing account | AWS Organizations management (payer) account | The payment instrument projects attach to, separate from the projects themselves: credits and free-tier allowances are counted per billing account, not per project — GKE's free tier is a monthly credit per billing account that only offsets zonal/Autopilot cluster fees (see the Zonal cluster row). AWS has no equivalent split below the account; consolidated billing instead rolls several accounts up under one payer account. |
+| Free Trial ($300 credit for 90 days) | AWS Free plan (accounts created since 2025-07-15; legacy 12-month Free Tier for older ones) | Both are credit-based trials with a hard end. GCP's ends at 90 days or when the $300 (~7,875,000₫) is spent; resources are then stopped and, without an upgrade within 30 days, permanently deleted (see Prerequisites). During the trial, the account can't request quota increases or add GPUs. AWS's Free plan gives $100–200 (~2,625,000–5,250,000₫) of credits for up to 6 months; when it ends, the account is closed and AWS keeps its content for 90 days: upgrading to a paid plan within them restores access, otherwise the account and its resources are permanently deleted. |
+| Free Tier (free monthly usage limits) | AWS Free Tier "Always free" offers | Both make certain services free up to a monthly limit, on paid accounts too; usage beyond it is charged. GCP's covers the control-plane fee of one zonal or Autopilot GKE cluster (see the Zonal cluster row) and 0.5 GB of Artifact Registry storage. |
+| Cloud Billing budget (`gcloud billing budgets create`) | AWS Budgets | Spend thresholds that send alerts (email by default); this guide's budget never stops spending (see "Budget alert" under Prerequisites). GCP's spend-cap budgets pause new usage of a few request-based services (such as Cloud Run and the Gemini API) but never running VMs or disks, so they can't stop a cluster; AWS Budgets can run Budget Actions automatically (e.g. apply an IAM policy, stop EC2 instances). Otherwise GCP needs a programmatic budget notification (to a Pub/Sub topic) plus your own code. |
 | Billing account IAM roles (`roles/billing.admin`, `roles/billing.costsManager`) | IAM policies with AWS Budgets actions (`budgets:ModifyBudget`, `budgets:ViewBudget`) | Needed to create, update or delete a budget (see "Budget alert"). GCP grants these on the billing account, a resource separate from the project (see the Billing account row). AWS has no separate billing resource: they are ordinary IAM permissions in the account that owns the budget; a budget in the management (payer) account can track the whole organization's costs. |
 | Pub/Sub | Amazon SNS (fan-out) / Amazon SQS (queue) | Not used by this guide; it is the channel programmatic budget notifications arrive on. An AWS budget can likewise notify an SNS topic. |
-| Cost breakdown report (Console → Billing → Cost breakdown) | AWS Bills page (Billing and Cost Management → Bills) | A built-in billing report that runs from usage cost through each savings line ("Free tier usage", "Promotional credits", "Spending-based discounts", …) to the total, filterable by project, service and time range (charge period or billing period); its links open Reports, GCP's interactive spend breakdowns (AWS Cost Explorer), with the same filters. This guide uses it only for the one-time check that GKE's control-plane fee is offset (see "Budget alert"). The AWS Bills page's Savings tab likewise lists a billing period's credits, Savings Plans and other discounts by type, each with details by service. |
-| Billing credit types (`PROMOTION`, `FREE_TIER`, `SUSTAINED_USAGE_DISCOUNT`, `DISCOUNT`) | AWS Budgets "Charge type" filter (Credit, Refund, …) | Decide which credits a budget subtracts. GCP picks individual credit types, which is how this guide's budget subtracts services' free usage tiers (`FREE_TIER`), sustained use discounts (`SUSTAINED_USAGE_DISCOUNT`) and GKE's free tier (credited as `DISCOUNT`) but not the trial's `PROMOTION` credit; an AWS budget includes or excludes credits as one Credit charge type, and discounts through its cost metric (net unblended and net amortized costs are after discounts). Sustained use discounts have no AWS counterpart: Savings Plans and Reserved Instances need a commitment. |
+| Cloud Billing Reports (Console → Billing → Reports; SKU) | AWS Cost Explorer (usage type) | An interactive breakdown of spend over time, filterable by project and service and groupable by SKU, the billed unit of a service (for example an E2 core-hour or a GB-month of a disk type). This guide uses it to find what is being charged after an unexpected budget alert (see "Budget alert"). Cost Explorer likewise filters and groups costs by service, account or usage type, AWS's closest counterpart to a SKU. |
 | Organization policy (`iam.automaticIamGrantsForDefaultServiceAccounts`) | AWS Organizations policies (SCPs, declarative policies) | Constraints set on an organization, folder or project that restrict what configuration the projects below it may use. This one stops GCP from automatically granting the default service accounts the Editor role, and is enforced by default for organizations created on or after May 3, 2024 (see the Compute Engine default service account row); Google now recommends the stricter `iam.managed.preventPrivilegedBasicRolesForDefaultServiceAccounts`, which also blocks granting them Editor or Owner later. A project with no organization — like this guide's — has no organization policies, so its default compute service account keeps the automatic Editor grant. On AWS, SCPs cap the permissions accounts may use and declarative policies enforce service configuration; neither has an equivalent of this constraint, since AWS creates no default role to grant. |
-| Google Cloud console (Console → Billing) | AWS Management Console (Billing and Cost Management console) | The web UI. This guide uses it only for what `gcloud` doesn't show: the Free Trial's remaining credit and days (Billing → Overview) and the one-time check in the Cost breakdown report (see the Cost breakdown report row). Its Billing pages show one billing account at a time, filterable by project; AWS's Billing and Cost Management console shows the signed-in account's costs, or, from an organization's management account, all its member accounts' costs. |
+| Google Cloud console (Console → Billing) | AWS Management Console (Billing and Cost Management console) | The web UI. Its Billing pages show one billing account at a time, filterable by project. This guide uses them only for what `gcloud` doesn't show: the Free Trial's remaining credit and days (Billing → Overview), and what is being charged after an unexpected budget alert (Billing → Reports). AWS's Billing and Cost Management console shows the signed-in account's costs, or, from an organization's management account, all its member accounts' costs. |
 | `gcloud` CLI | `aws` CLI + `eksctl` | GCP bundles cluster operations into `gcloud container clusters`; EKS-specific operations on AWS typically need `eksctl` (or Terraform) alongside the base `aws` CLI. Installed as the Google Cloud CLI, one of the tools Google groups under the name Google Cloud SDK (with the client libraries) — hence the `Cloud SDK` install directory and the `CLOUDSDK_*` environment variables such as `CLOUDSDK_PYTHON` (see Prerequisites); `gke-gcloud-auth-plugin` is one of its optional components. It bundles its own Python on Windows and x86_64 Linux; on macOS its installer installs one if needed. On AWS, an "SDK" is a per-language client library; the `aws` CLI is a separate install. |
 | `gcloud services enable` (API enablement) | — (no per-service enablement) | GCP requires enabling each service's API per project; AWS services are generally usable without a separate enablement step (some features, such as opt-in Regions, still need opting in). |
 | `gke-gcloud-auth-plugin` | `aws eks get-token` (via the `aws` CLI) | kubectl exec-credential plugin that turns cloud credentials into cluster auth tokens. `gcloud container clusters get-credentials` corresponds to `aws eks update-kubeconfig`. |
@@ -2019,12 +2049,6 @@ the Notes column for where the mapping breaks down.
 | `kube-dns`, `kube-proxy`, `metrics-server` | CoreDNS, `kube-proxy`, metrics-server (EKS add-ons) | The remaining system pods GKE preinstalls and versions for you. GKE's default cluster DNS is `kube-dns`, not CoreDNS. EKS installs CoreDNS and `kube-proxy` by default too, but as add-ons you version yourself; `metrics-server` is not installed by default on an EKS cluster (recent `eksctl` versions add it as an EKS add-on; otherwise it is an EKS community add-on you add yourself), while GKE ships and auto-resizes it. |
 | GKE Ingress load balancer (`l7-default-backend`) | AWS Load Balancer Controller (ALB) | Provisions an HTTP(S) load balancer from an Ingress. GKE runs the controller for you; on EKS you install it yourself. `l7-default-backend` (the 404 backend) has no pod-level equivalent on ALB. |
 | `BackendConfig` (GKE CRD) | AWS Load Balancer Controller annotations (e.g. `alb.ingress.kubernetes.io/healthcheck-path`) | Per-Service load-balancer settings (health check, timeouts, Cloud CDN, Cloud Armor, IAP, …), attached to a Service with the `cloud.google.com/backend-config` annotation. With the AWS controller, the ALB's equivalents (health check, WAF, OIDC/Cognito authentication, …) are annotations on the Ingress or on the Service itself, a Service's taking priority; there is no per-Service settings resource, and CDN is a separate service (CloudFront). |
-
-**Note**: this project's GCP account is on a Free Trial, which blocks all quota increase
-requests (AWS's equivalent, account-level Service Quotas, allows requesting increases via a
-support case). The quota-exhaustion workaround used in this guide (e.g. `pd-standard` over
-`pd-balanced` for `stateless-pool`, see Step 1) is specific to that Free Trial limitation, not a
-general GCP-vs-AWS difference.
 
 ---
 
@@ -2039,11 +2063,6 @@ general GCP-vs-AWS difference.
   hand around a `Released` disk isn't documented here. Recover from the bucket instead.
 - Backing up Kafka's data — it only carries saga messages in transit (see Prerequisites for what
   losing them leaves to correct by hand).
-- An Artifact Registry cleanup policy — content-hash tags never collide or get overwritten, so
-  the registry only grows; nothing here deletes an old image once no deployed release still
-  references it. With immutable tags on (Step 9), a cleanup policy can't delete tagged images
-  either, so such a policy would also need immutability turned off, or old tags handled some
-  other way.
 - The frontend's deployment: a container image and Helm chart for the Angular app, a frontend
   CI workflow, and the public Ingress (`/` to the frontend, `/api/*` to the gateway, with a
   `BackendConfig` health check per backend Service). Until then every Service is
@@ -2078,7 +2097,7 @@ mục "Yêu cầu môi trường").
 ## Kiến trúc tổng quan
 
 - GKE Standard, cluster **zonal** (không phải regional — ưu đãi miễn phí control-plane của GKE
-  chỉ áp dụng cho 1 cluster zonal mỗi billing account), 1 namespace `cafe` duy nhất.
+  chỉ áp dụng cho 1 cluster zonal hoặc Autopilot mỗi billing account), 1 namespace `cafe` duy nhất.
 - 2 node pool: `stateful-pool` (on-demand, taint `workload=stateful:NoSchedule`, chứa Postgres +
   Kafka) và `stateless-pool` (Spot, autoscaling min 0, chứa mọi thứ còn lại).
 - **CloudNativePG** (operator Postgres), **Barman Cloud Plugin** (backup lên GCS) và **Strimzi**
@@ -2152,28 +2171,19 @@ mục "Yêu cầu môi trường").
 - `git` và `sha256sum` nằm trong `PATH` — `scripts/deploy.sh` kiểm tra trạng thái repo bằng git, còn
   `scripts/image-tag.sh` tính hash bằng `sha256sum` (Git Bash có sẵn cả 2; macOS trước bản 15
   (Sequoia) không có `sha256sum`).
-- Project GCP đã bật billing. Project của tài liệu này chạy trên billing account **Free Trial**,
-  kết thúc vào ngày **2026-12-08** hoặc khi đã tiêu hết $300 (~7.875.000₫) credit, tuỳ mốc nào tới
-  trước (Console → **Billing** → **Overview**, mục **Free credit**, cho biết số ngày và credit còn
-  lại). Khi đó mọi tài nguyên bị dừng; nếu không nâng cấp billing account trong 30 ngày gia hạn tiếp
-  theo, mọi thứ trong project bị xoá vĩnh viễn: cluster cùng các persistent disk (dữ liệu của
-  Postgres và Kafka), bucket backup trên GCS, Secret Manager, Artifact Registry và toàn bộ thiết lập
-  IAM và Workload Identity. Nâng cấp trong thời gian gia hạn thì *có thể* lấy lại được, nhưng Google
-  không cam kết. Trước ngày hết hạn, hoặc nâng cấp billing account lên tài khoản trả phí (credit
-  chưa dùng vẫn được giữ tới hạn của nó), hoặc chép toàn bộ bucket backup ra khỏi project — sang 1
-  bucket thuộc 1 project gắn với billing account trả phí khác, hoặc bằng
-  `gcloud storage rsync -r gs://cafe-microservices-cafe-pg-backups <dir>`. Chép mọi prefix, vì sau
-  1 lần khôi phục backup nằm dưới 1 prefix mới, và chép cả base backup lẫn WAL, vì thiếu 1 trong 2
-  thì phần còn lại vô dụng; cách khôi phục từ 1 trong 2 bản chép này nằm ở cuối mục "Khôi phục sau
-  khi mất cluster Postgres". Bucket chỉ chứa dữ liệu của Postgres; dữ liệu của Kafka xem gạch đầu
-  dòng tiếp theo.
-- Dữ liệu của Kafka không có backup nào: nó chỉ chứa các message saga đang chuyển giữa các
-  service, và mất nó là mất các message chưa được consume. Job saga reconciliation của
-  order-service gửi lại lệnh của order đang chờ reply cho lệnh reserve hoặc commit, nhưng chỉ 3
-  lần, cách nhau khoảng 1 phút, và các lần gửi lại trong lúc Kafka không hoạt động cũng bị tính.
-  Sau đó nó đưa order về OPEN hoặc CONFIRMED; stock mà inventory-service đã giữ hoặc đã trừ cho
-  order đó vẫn như vậy, cũng như stock mà 1 lệnh release-stock bị mất lẽ ra đã nhả, cho tới khi
-  được sửa tay.
+- 1 project GCP gắn với billing account trả phí. Phần dùng vượt Free Tier sẽ bị tính tiền, nên hãy
+  tạm dừng cluster giữa các buổi làm việc và tạo cảnh báo ngân sách ở bên dưới. Tài khoản Free Trial
+  cũng dùng được. Thời gian dùng thử kết thúc sau 90 ngày, hoặc sớm hơn nếu tiêu hết $300
+  (~7.875.000₫) credit, nên hãy nâng cấp tài khoản trước lúc đó. Nếu không nâng cấp, mọi tài nguyên
+  bị dừng khi hết hạn, rồi bị xoá vĩnh viễn sau 30 ngày. Nâng cấp trong 30 ngày đó có thể lấy lại
+  được chúng, nhưng Google không cam kết.
+- Postgres được backup lên 1 bucket GCS (xem "Khôi phục Postgres từ backup"), nhưng dữ liệu của
+  Kafka không có backup nào: nó chỉ chứa các message saga đang chuyển giữa các service, và mất nó là
+  mất các message chưa được consume. Job saga reconciliation của order-service gửi lại lệnh của
+  order đang chờ reply cho lệnh reserve hoặc commit, nhưng chỉ 3 lần, cách nhau khoảng 1 phút, và
+  các lần gửi lại trong lúc Kafka không hoạt động cũng bị tính. Sau đó nó đưa order về OPEN hoặc
+  CONFIRMED; stock mà inventory-service đã giữ hoặc đã trừ cho order đó vẫn như vậy, cũng như stock
+  mà 1 lệnh release-stock bị mất lẽ ra đã nhả, cho tới khi được sửa tay.
 - Chạy mọi lệnh từ thư mục gốc của repo — các đường dẫn như `k8s/data-layer/` và `charts/cafe`
   là đường dẫn tương đối so với thư mục đó.
 - Chốt trước project ID, tên/zone cluster, tên bucket backup Postgres. Các giá trị này còn được đưa
@@ -2202,7 +2212,7 @@ gcloud services enable compute.googleapis.com container.googleapis.com secretman
 
 Bước 9 còn cần một repository GitHub đã bật Actions và quyền admin trên repo đó (để cấu hình
 branch protection) — không cần thêm CLI nào ngoài `gcloud` (và `docker`, chỉ cho bước lint và
-build image ở local, đều tùy chọn), dù GitHub CLI (`gh`) là cách tiện lợi để chạy lần đầu thủ công.
+build image ở local, đều tuỳ chọn), dù GitHub CLI (`gh`) là cách tiện lợi để chạy lần đầu thủ công.
 
 ### Cảnh báo ngân sách (budget alert)
 
@@ -2210,8 +2220,8 @@ Một budget của Cloud Billing gửi email cho các admin và user của billi
 1 ngưỡng. Nó chỉ cảnh báo — không bao giờ chặn hay dừng việc chi tiêu — nhưng các ngưỡng thấp của
 nó là cách rẻ để không quên 1 cluster vẫn chạy giữa các buổi làm việc. Tạo, sửa hoặc xoá budget cần
 role Billing Account Administrator hoặc Billing Account Costs Manager. Các API của nó được gọi qua
-project mà `gcloud config` đang trỏ tới, nên bật ở chính project đó. Chạy các block của mục này
-trong cùng 1 shell, riêng block cuối (block sửa budget) chỉ dùng cho budget đã có sẵn:
+project mà `gcloud config` đang trỏ tới, nên bật ở chính project đó. Chạy 2 block của mục này trong
+cùng 1 shell:
 
 ```bash
 gcloud services enable cloudbilling.googleapis.com billingbudgets.googleapis.com
@@ -2220,89 +2230,52 @@ billing_account="${billing_account#billingAccounts/}"
 gcloud billing accounts describe "$billing_account" --format='value(currencyCode)'
 ```
 
-Lệnh cuối in ra đơn vị tiền của account; `--budget-amount` phải dùng đúng đơn vị đó. Với cách tính
-credit mặc định, budget đếm chi tiêu *sau* khi trừ credit, mà trên Free Trial con số này gần như
-bằng 0 cho tới khi hết credit, nên budget sẽ không bao giờ báo. Thay vào đó, budget chỉ trừ các
-loại credit liệt kê trong `--filter-credit-types`: `FREE_TIER` (free tier của các dịch vụ);
-`SUSTAINED_USAGE_DISCOUNT` (node E2 và Spot không được giảm giá này, nên ở đây nó không thay đổi
-gì; nó được liệt kê để budget vẫn chỉ đo credit Free Trial nếu dùng loại máy khác); và
-`DISCOUNT` — Google mô tả là giảm giá theo hợp đồng chi tiêu, nhưng ưu đãi miễn phí của GKE (khoản
-bù phí control plane của cluster zonal) cũng nằm ở loại này (xem lần kiểm tra 1 lần ở dưới block
-tạo budget). Credit `PROMOTION`, tức $300 (~7.875.000₫) của Free Trial, không bị trừ mà vẫn tính là
-chi tiêu, nhờ vậy budget đo được tốc độ tiêu credit Free Trial.
+Lệnh cuối in ra đơn vị tiền của account, và số tiền của budget ở block sau phải dùng đúng đơn vị đó.
+Nếu không phải USD, thay `20USD` ở đó bằng số tiền nguyên tương đương (gcloud đọc sai phần thập
+phân: `92.5EUR` thành 92.000000005 EUR).
 
-Chi tiêu được tính lại từ ngày 1 mỗi tháng (giờ Thái Bình Dương) và chỉ hiện trong billing sau vài
-giờ tới khoảng 1 ngày, nên mỗi cảnh báo nghĩa là "chi tiêu từ đầu tháng tới giờ đã vượt mức này".
-Các ngưỡng là tỷ lệ của budget $100 (~2.625.000₫) và cho 2 tín hiệu:
+Budget gửi cảnh báo khi chi tiêu trong tháng chạm $5, $10 và $20 (~131.250₫, ~262.500₫ và
+~525.000₫), và khi chi tiêu cả tháng được dự báo sẽ chạm $20. Chi tiêu được tính từ ngày 1 mỗi tháng
+(giờ Thái Bình Dương), và hiện trong billing chậm hơn lúc sử dụng từ vài giờ tới khoảng 1 ngày.
 
-- $10, $20 và $40 (~262.500₫, ~525.000₫ và ~1.050.000₫): 1 cluster bị quên chưa tạm dừng. Khi cả 2
-  pool đều chạy, cluster tốn khoảng $2.2–2.8 (~58.000–74.000₫) mỗi ngày, nên chỉ riêng việc chạy
-  liên tục cũng chạm các mức này sau khoảng 4, 7–9 và 14–18 ngày (ước tính từ giá niêm yết của node
-  và disk, không lấy từ hoá đơn). Khi tạm dừng, disk, bucket, registry và secret chỉ tốn khoảng $1
-  (~26.000₫) mỗi tháng, nên riêng việc tạm dừng không bao giờ chạm các mức này, nhưng các buổi làm
-  việc trong tháng thì có: nếu 1 cảnh báo tới sớm hơn mức mà số giờ bạn đã chạy cluster giải thích
-  được, hãy kiểm tra cả 2 pool đều đang ở 0 node (lệnh cuối của phần "Tạm dừng").
-- $50, $90 và $100 (~1.312.500₫, ~2.362.500₫ và ~2.625.000₫), cùng mức $100 theo dự báo: tốc độ
-  tiêu credit Free Trial. $100 mỗi tháng xấp xỉ tốc độ tiêu hết $300 (~7.875.000₫) trong 90 ngày
-  của Free Trial, nên cảnh báo theo dự báo nghĩa là "đang tiêu nhanh tới mức sẽ hết credit sớm":
+Khi đã deploy cả 6 service, cluster ổn định ở 1 node `stateful-pool` và khoảng 4 node
+`stateless-pool`, tốn khoảng $3.7 (~97.000₫) mỗi ngày theo giá niêm yết. Nếu để cluster chạy liên
+tục, chi phí lần lượt chạm 3 mức trên sau khoảng 1,4 ngày, 2,7 ngày và 5,4 ngày. Khi cluster tạm
+dừng, đĩa, secret, backup và image vẫn tốn khoảng $1 tới $2 (~26.000₫ tới ~53.000₫) mỗi tháng, tuỳ
+số image đang lưu.
+
+Budget tính chi tiêu đã trừ credit, nên khi credit Free Trial còn đủ trả thì không có cảnh báo nào,
+kể cả sau khi tài khoản đã nâng cấp lên trả phí. Google Cloud console hiện số credit và số ngày còn
+lại ở **Billing** → **Overview**, nên trong thời gian còn credit, hãy theo dõi ở đó.
+
+Tạo budget:
 
 ```bash
 budgets="$(gcloud billing budgets list --billing-account="${billing_account:?run the block above in this shell first}" --filter='displayName="cafe-microservices monthly"' --format='value(name)')" &&
   { [[ -z $budgets ]] || { echo "a budget named cafe-microservices monthly already exists: $budgets (see the notes after this block)" >&2; false; }; } &&
   gcloud billing budgets create --billing-account="$billing_account" \
     --display-name="cafe-microservices monthly" \
-    --budget-amount=100USD --calendar-period=month \
+    --budget-amount=20USD --calendar-period=month \
     --filter-projects=projects/cafe-microservices \
-    --credit-types-treatment=include-specified-credits \
-    --filter-credit-types=FREE_TIER,SUSTAINED_USAGE_DISCOUNT,DISCOUNT \
-    --threshold-rule=percent=0.1 --threshold-rule=percent=0.2 --threshold-rule=percent=0.4 \
-    --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 \
+    --threshold-rule=percent=0.25 --threshold-rule=percent=0.5 --threshold-rule=percent=1.0 \
     --threshold-rule=percent=1.0,basis=forecasted-spend
 ```
 
-Nếu đơn vị tiền của account không phải USD, thay `100USD` bằng số tiền nguyên tương đương theo đơn
-vị đó (gcloud đọc sai phần thập phân: `92.5EUR` thành 92.000000005 EUR). Nếu block dừng vì đã có 1
-budget cùng tên, giữ budget đó — budget thứ 2 sẽ gửi mọi cảnh báo 2 lần — và đưa nó về đúng cấu
-hình bằng block sửa budget bên dưới; nếu block in ra nhiều hơn 1 tên, trước hết xoá bớt bằng
-`gcloud billing budgets delete` cho tới khi chỉ còn 1, rồi chạy lại block.
+Nếu block dừng vì đã có budget cùng tên, xoá từng budget được liệt kê trong thông báo lỗi bằng
+`gcloud billing budgets delete <name>`, rồi chạy lại block.
 
-Kiểm tra 1 lần, từ khoảng 1 ngày sau khi Bước 1 tạo cluster, trong Console → **Billing** → **Cost
-breakdown**, rằng phí control plane đã được bù: lọc theo project này và dịch vụ Kubernetes Engine,
-và chọn **Time range** là **Charge period**, gồm những ngày cluster tồn tại (mặc định là **Billing
-period**, chỉ liệt kê các tháng đã xuất hoá đơn). Budget đã trừ các loại credit ở 3 dòng của report
-này: "Free tier usage" (`FREE_TIER`), "Sustained use discounts" (`SUSTAINED_USAGE_DISCOUNT`) và
-"Spending-based discounts" (`DISCOUNT`). Phần nào được bù bằng "Promotional credits" (`PROMOTION`)
-là phí mà ưu đãi miễn phí của GKE không miễn, ví dụ phí của cluster thứ 2 hoặc cluster regional;
-credit Free Trial trả phần đó và budget đúng khi tính nó là chi tiêu, nên đừng thêm `PROMOTION`.
-Nếu khoản bù nằm ở dòng khác, thêm loại credit của dòng đó vào `--filter-credit-types` ở cả block
-tạo budget và block sửa budget rồi chạy block sửa budget (sau khi chạy lại 2 block đầu của mục
-này; lần này block tạo budget sẽ dừng và in ra tên budget). Khoản bù nào budget không trừ — kể cả
-khoản nằm ở dòng "Others", dòng không ứng với loại credit nào — sẽ khiến budget tính khoảng $73
-(~1.900.000₫) phí control plane mỗi tháng của cluster là chi tiêu, nên các ngưỡng thấp sẽ báo cả
-khi cluster đang tạm dừng.
+Khi chạy, cluster tốn khoảng $0.15 (~4.000₫) mỗi giờ. Nếu cảnh báo tới sớm hơn mức mà số giờ bạn đã
+chạy cluster giải thích được, trước hết hãy kiểm tra xem có quên tạm dừng cluster không: khi cluster
+đã tạm dừng, `gcloud compute instances list --filter="name~^gke-cafe-cluster-"` không liệt kê
+instance nào. Tiếp theo, kiểm tra xem billing account có cluster thứ 2 không, vì ưu đãi miễn phí của
+GKE chỉ bù phí control plane của 1 cluster. `$billing_account` được đặt ở block đầu tiên của mục
+này, nên nếu là shell mới thì hãy chạy lại block đó trước. Sau đó liệt kê các project của account
+bằng `gcloud billing projects list --billing-account="$billing_account"`, rồi chạy
+`gcloud container clusters list --project=<project>` cho từng project. Nếu lệnh hỏi có bật
+Kubernetes Engine API không, trả lời N: project đó không có cluster nào.
 
-Với 1 budget đã có, block này đặt mọi giá trị mà block tạo budget đặt, trừ tên hiển thị: số tiền,
-chu kỳ, cách tính credit, danh sách project, danh sách loại credit và các ngưỡng, trong đó danh
-sách và ngưỡng bị thay thế chứ không gộp. Mọi thứ khác giữ nguyên, gồm tên hiển thị, phần cài đặt
-thông báo và mọi bộ lọc mà block tạo budget không đặt, như service hay label; lệnh describe ở cuối
-in ra kết quả. Thay `100USD` như ở trên nhưng giữ mã tiền tệ: API từ chối mã khác với đơn vị tiền
-của budget, còn 1 con số không kèm mã được chấp nhận và hiểu theo đơn vị đó mà không kiểm tra.
-`--help` của lệnh update mô tả `percent` là số nguyên từ 0 tới 100, nhưng nó đặt cùng field với
-`--threshold-rule` của lệnh create, nên nhận cùng dạng phân số (0.1 là 10%):
-
-```bash
-[[ ${budgets:?no existing budget found by the block above: run it in this shell first, and use this block only if it stopped} != *$'\n'* ]] || { echo "more than one budget named cafe-microservices monthly: $budgets (see the notes after the create block)" >&2; false; } &&
-  gcloud billing budgets update "$budgets" \
-    --budget-amount=100USD --calendar-period=month \
-    --filter-projects=projects/cafe-microservices \
-    --credit-types-treatment=include-specified-credits \
-    --filter-credit-types=FREE_TIER,SUSTAINED_USAGE_DISCOUNT,DISCOUNT \
-    --clear-threshold-rules \
-    --add-threshold-rule=percent=0.1 --add-threshold-rule=percent=0.2 --add-threshold-rule=percent=0.4 \
-    --add-threshold-rule=percent=0.5 --add-threshold-rule=percent=0.9 --add-threshold-rule=percent=1.0 \
-    --add-threshold-rule=percent=1.0,basis=forecasted-spend &&
-  gcloud billing budgets describe "$budgets"
-```
+Nếu cả 2 bước kiểm tra đều không giải thích được cảnh báo, hãy mở **Billing** → **Reports** trong
+Google Cloud console, lọc theo project này và nhóm theo SKU để xem khoản nào đang bị tính tiền.
 
 ---
 
@@ -2352,12 +2325,8 @@ gcloud container node-pools create stateless-pool \
 gcloud container node-pools delete default-pool --cluster=cafe-cluster --zone=us-central1-a --quiet
 ```
 
-Dùng `pd-standard` thay vì `pd-balanced`/SSD cho `stateless-pool`: rẻ hơn, và trên project Free
-Trial thì quota SSD theo region rất dễ cạn mà không xin tăng được — `pd-standard` lấy từ 1 quota
-bucket khác, rộng rãi hơn nhiều.
-
-Từ khoảng 1 ngày sau bước này, thực hiện lần kiểm tra 1 lần rằng phí control plane đã được bù
-(xem "Cảnh báo ngân sách" trong mục "Yêu cầu môi trường").
+`stateless-pool` dùng `pd-standard`, loại đĩa có giá chưa tới 1 nửa giá `pd-balanced`: $0.04
+(~1.050₫) thay vì $0.10 (~2.625₫) cho mỗi GB mỗi tháng.
 
 ---
 
@@ -2776,7 +2745,7 @@ deploy image ứng với commit đang checkout. Trước mọi lần `helm upgra
   chạy `git fetch` nếu nó đã có trên `master`; thiếu ref `origin/master` cũng làm bước kiểm tra này
   fail. Sửa đổi chưa commit của `scripts/deploy.sh` vẫn thử được từ `master`, vì kiểm tra ở trên
   miễn cho nó. Các kiểm tra trạng thái repo này chạy trước các kiểm tra môi trường bên dưới, và các
-  biến git được kế thừa (`GIT_DIR` và các biến tương tự) bị xóa trước, nên chúng luôn đọc đúng
+  biến git được kế thừa (`GIT_DIR` và các biến tương tự) bị xoá trước, nên chúng luôn đọc đúng
   checkout này.
 - `helm` trên `PATH` cũ hơn 4.1.1 (xem mục "Yêu cầu môi trường"), hoặc không báo được phiên bản.
 - `gcloud` trên `PATH` không khởi động được (trên Git Bash cho Windows, hãy đặt `CLOUDSDK_PYTHON`
@@ -2794,8 +2763,9 @@ deploy image ứng với commit đang checkout. Trước mọi lần `helm upgra
   lần chạy CI nào build (ví dụ 1 commit bên trong 1 nhánh đã merge) — hãy deploy 1 commit mà CI đã
   build, như đỉnh của `master` hoặc 1 merge commit — hoặc lần chạy `backend-ci` trên `master` cho
   nó vẫn đang chạy hoặc đã fail (chờ, hoặc sửa lỗi); nếu `master` đã có nội dung đó nhưng chưa lần
-  chạy nào build nó, chạy `workflow_dispatch` cho `backend-ci` trên `master` để build. Bước kiểm
-  tra này dùng credential gcloud của chính bạn; còn node của cluster pull image bằng service
+  chạy nào build nó, chạy `workflow_dispatch` cho `backend-ci` trên `master` để build. Image đó cũng
+  có thể đã bị xoá vì là image cũ (xem "Xoá image cũ"); khi đó, hãy deploy đỉnh của `master`. Bước
+  kiểm tra này dùng credential gcloud của chính bạn; còn node của cluster pull image bằng service
   account riêng của chúng, được cấp `roles/artifactregistry.reader` ở phần thiết lập GCP của
   Bước 9.
 
@@ -2917,7 +2887,7 @@ Các triệu chứng có thể gặp khi deploy — phần lớn ở lần deplo
    nếu lần install đầu tiên chưa từng thành công thì không có gì để rollback). Cách nào thì cũng chỉ
    image và manifest quay lại, còn schema database thì không: mặc định `*:future` của Flyway để
    image cũ khởi động qua được các migration nó không biết, nhưng `ddl-auto: validate` của
-   Hibernate làm nó fail lúc khởi động nếu 1 cột hay bảng nó map tới đã bị xóa, đổi tên hoặc đổi
+   Hibernate làm nó fail lúc khởi động nếu 1 cột hay bảng nó map tới đã bị xoá, đổi tên hoặc đổi
    kiểu, và 1 cột `NOT NULL` mới không có giá trị mặc định sẽ làm lệnh insert của nó fail lúc
    chạy. Event Kafka mà bản mới đã publish cũng có thể không deserialize được ở consumer cũ và rơi
    vào DLQ. Không có gì replay các record trong `<topic>.dlq`; chúng được giữ lại để chẩn đoán. Các
@@ -3008,8 +2978,8 @@ WIF_PROVIDER=github-actions-provider
 GH_REPO=tanhutminh/cafe-microservice-project
 
 # The registry the workflow pushes to. --immutable-tags: a pushed content-hash tag can never be
-# moved to a different image, so what deploy.sh checked is what the nodes pull. It also means a
-# tagged image can't be deleted or untagged - turn immutability off first if you ever must.
+# moved to a different image, so what deploy.sh checked is what the nodes pull. A tagged image can't
+# be deleted or untagged either (see "Removing old images").
 gcloud artifacts repositories create "$AR_REPO" \
   --repository-format=docker --location="$REGION" --project="$PROJECT_ID" \
   --description="Backend service images" --immutable-tags
@@ -3019,6 +2989,13 @@ gcloud artifacts repositories update "$AR_REPO" \
   --location="$REGION" --project="$PROJECT_ID" --immutable-tags
 gcloud artifacts repositories describe "$AR_REPO" \
   --location="$REGION" --project="$PROJECT_ID" --format='value(dockerConfig.immutableTags)'
+
+# Deleting an image removes only its tag and index; its 2 manifests stay behind, untagged. This
+# policy deletes untagged manifests older than 7 days that no index references.
+gcloud artifacts repositories set-cleanup-policies "$AR_REPO" \
+  --location="$REGION" --project="$PROJECT_ID" --policy=- --no-dry-run <<'EOF'
+[{"name": "delete-untagged", "action": {"type": "Delete"}, "condition": {"tagState": "untagged", "olderThan": "7d"}}]
+EOF
 
 # Nodes need to pull from it. A node pool with no --service-account set at creation uses the
 # Compute Engine default SA - `gcloud container node-pools describe ... --format="value(config.serviceAccount)"`
@@ -3473,6 +3450,55 @@ service có nội dung thực sự thay đổi (hoặc cả 6, nếu `common-lib
 thay đổi), còn 1 lần push sửa `scripts/image-tag.sh` làm đổi các tag nó tính ra, vd tăng `salt`,
 sẽ rebuild cả 6 — xem Bước 8 để deploy nó (`scripts/deploy.sh`).
 
+### Xoá image cũ
+
+Registry tăng khoảng 1,5 GB mỗi tháng, chủ yếu do các bản cập nhật dependency và base image. 0,5 GB
+đầu tiên được miễn phí, phần vượt quá tốn $0.10 (~2.625₫) cho mỗi GB mỗi tháng. Xem dung lượng hiện
+tại bằng
+`gcloud artifacts repositories describe cafe-images --location=us-central1 --project=cafe-microservices`,
+và xoá image cũ khi dung lượng vượt khoảng 10 GB, lúc đó tốn khoảng $1 (~26.000₫) mỗi tháng.
+
+Block này chỉ liệt kê các image cần xoá, và chạy được cả khi cluster đang tạm dừng. Nó chừa lại 5
+image mới nhất của mỗi service. Các image mà 1 ReplicaSet còn tham chiếu cũng được chừa lại, vì việc
+bật lại cluster hoặc rollback có thể pull lại chúng:
+
+```bash
+old_images=""
+used=$(kubectl get replicaset -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.items[*].spec.template.spec.containers[*].image}') &&
+  { [[ -n $used ]] || { echo "no ReplicaSet found in the cafe namespace: deploy first (Step 8)" >&2; false; }; } &&
+  old_images=$(gcloud artifacts docker images list us-central1-docker.pkg.dev/cafe-microservices/cafe-images --include-tags --filter='tags:*' --sort-by=~createTime --format='value(package,tags)' |
+    tr -d '\r' | awk -v used="$used" '++count[$1] > 5 && !index(used, $1 ":" $2) {print $1 ":" $2}') &&
+  printf '%s\n' "$old_images"
+```
+
+Đọc danh sách trước khi làm tiếp: image đã xoá thì không lấy lại được, và `deploy.sh` từ chối deploy
+1 commit nếu có image nào của nó đã bị xoá.
+
+Chạy block tiếp theo trong cùng shell. Nó tắt immutable tags, vì khi đang bật thì không xoá được
+image còn tag, rồi xoá các image trong danh sách và bật lại immutable tags. Đừng merge hay deploy từ
+lúc chạy block liệt kê cho tới khi block này chạy xong; nếu đã lỡ làm vậy, hãy chạy lại block liệt
+kê trước:
+
+```bash
+[[ -n ${old_images:?nothing to delete, or the block above has not run in this shell} ]] &&
+  gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --no-immutable-tags &&
+  for image in $old_images; do gcloud artifacts docker images delete "$image" --quiet; done
+gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --immutable-tags
+gcloud artifacts repositories describe cafe-images --location=us-central1 --project=cafe-microservices --format='value(dockerConfig.immutableTags)'
+```
+
+Lệnh cuối phải in ra `True`. Nếu không, chạy lại 2 lệnh cuối.
+
+Block trên chỉ xoá tag và index (danh sách các manifest) của mỗi image. Phần còn lại của image vẫn
+nằm trong registry dưới dạng các manifest, nên dung lượng chưa giảm ngay. Cleanup policy đã đặt ở
+phần "Thiết lập phía GCP" sẽ xoá các manifest đó trong khoảng 1 ngày nếu chúng đã quá 7 ngày tuổi,
+hoặc khoảng 1 ngày sau khi chúng đủ 7 ngày tuổi nếu chưa. Chỉ khi đó dung lượng mới giảm.
+
+Để kiểm tra policy đã được đặt chưa, chạy
+`gcloud artifacts repositories list-cleanup-policies cafe-images --location=us-central1 --project=cafe-microservices`.
+Nếu kết quả không có `delete-untagged`, hãy chạy lệnh `set-cleanup-policies` trong phần "Thiết lập
+phía GCP", sau khi đặt các biến của block đó.
+
 ## Tạm dừng và bật lại cluster giữa các buổi làm việc
 
 Không có gì ở đây cần chạy suốt ngày đêm, nên giữa các buổi làm việc có thể đưa cả 2 node pool về 0
@@ -3620,6 +3646,10 @@ cho tới khi bạn tự xoá
 (`kubectl get backup.postgresql.cnpg.io -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster`
 liệt kê chúng).
 
+Nếu bạn giữ 1 bản chép của bucket backup ở ngoài project (xem cuối mục "Khôi phục sau khi mất
+cluster Postgres"), hãy cập nhật nó ngay bằng cách chạy lại lệnh `gcloud storage rsync` đã dùng để
+tạo nó: backup của lần tạm dừng đã xong, nên bản chép sẽ có cả backup đó.
+
 ### Bật lại
 
 Làm theo thứ tự ngược lại: `stateless-pool` trước, để các operator và pod hệ thống của GKE có chỗ
@@ -3717,6 +3747,9 @@ cho: khi Postgres đang chạy, tối đa là phần WAL chưa được archive,
 nhất 5 phút 1 lần (`archive_timeout`); qua 1 lần tạm dừng thì không mất gì, vì lần tạm dừng bắt
 đầu bằng 1 backup đã hoàn tất. Restore mất bao lâu — thứ mà *recovery time objective* (RTO) đặt
 giới hạn cho — thì do lần tập dượt dưới đây đo.
+
+Nếu mất project thì bucket cũng mất theo, nên hãy giữ thêm 1 bản chép ở ngoài project (xem cuối mục
+"Khôi phục sau khi mất cluster Postgres").
 
 ### Tập dượt restore
 
@@ -3949,22 +3982,35 @@ giữ các message và offset đã commit của các consumer từ sau thời đ
   lệnh đó, và stock bị giữ mà không thuộc order nào — do 1 lệnh release-stock bị mất, hoặc 1 lệnh
   cho 1 order đã mất mà inventory-service chưa consume.
 
-Để khôi phục vào 1 môi trường mới từ 1 bản chép của bucket (xem mục "Yêu cầu môi trường"), dựng môi
-trường đó theo tài liệu này, đặt bucket chứa các backup vào `destinationPath` của
-`postgres-backup.yaml` (xem danh sách các tên được ghi cứng vào file của repo trong mục "Yêu cầu môi
-trường"). Bản chép nằm trong bucket của 1 project trả phí khác thì dùng được ngay, bỏ qua lệnh
-`buckets create` ở Bước 2; bản chép trên máy thì đưa vào bucket mới bằng
-`gcloud storage rsync -r <dir> gs://<new-bucket>`, sau đó `gcloud storage ls gs://<new-bucket>/`
-phải liệt kê các prefix `<serverName>/` ngay ở gốc bucket. Trước lệnh
-`kubectl apply -f k8s/data-layer/` của Bước 6, sửa `postgres-cluster.yaml` như ở bước 2, để Cluster
-mới restore từ bucket thay vì chạy `initdb`. Sau lệnh apply đó, chạy các lệnh chờ của bước 2, bước
-3 và bước 4, rồi làm tiếp từ Bước 7; phần mở đầu của mục này không áp dụng, vì chưa có service nào
-chạy và Bước 8 sẽ khởi động chúng. Kafka ở đó bắt đầu rỗng, nên mọi message đã gửi nhưng chưa được
-consume tại thời điểm Postgres quay về đều mất, dù Kafka cũ sau đó có giao nó hay không; ngoài ra
-các gạch đầu dòng ở trên vẫn đúng. `deploy.sh` của Bước 8 khởi động cả 6 service cùng lúc, nên nếu
-inventory-service lên sau order-service vài phút, job saga reconciliation của order-service có thể
-bỏ cuộc với các order đang dở saga lúc đó trước khi inventory-service trả lời; khi đó hãy kiểm tra
-stock cần sửa tay như gạch đầu dòng cuối ở trên mô tả.
+Nếu mất cả project thì bucket backup cũng mất theo, và chỉ còn lại bản chép nằm ngoài project. Hãy
+tạo sẵn 1 bản bằng `gcloud storage rsync -r gs://cafe-microservices-cafe-pg-backups <copy>`, trong
+đó `<copy>` là 1 thư mục trên máy, hoặc `gs://<bucket>` nếu chép sang 1 bucket đã có của project
+khác. Hãy chép toàn bộ bucket: base backup và WAL không dùng được nếu thiếu nhau, và sau mỗi lần
+khôi phục, các backup mới nằm dưới 1 prefix mới.
+
+Nếu chép sang 1 bucket, project chứa bucket đó phải gắn với 1 billing account trả phí khác. Khi 1
+billing account bị đóng, mọi project gắn với nó đều bị dừng, nên bản chép nằm cùng account có thể
+mất cùng với bản gốc.
+
+1 bản chép chỉ khôi phục được những gì đã backup tại lúc chép, nên hãy chạy lại lệnh đều đặn, ví dụ
+trong mỗi lần tạm dừng, sau khi backup của lần đó đã xong. Lần chạy lại chỉ chép phần mới.
+
+Để khôi phục vào 1 môi trường mới từ 1 bản chép như vậy, dựng môi trường đó theo tài liệu này, đặt
+bucket chứa các backup vào `destinationPath` của `postgres-backup.yaml` (xem danh sách các tên được
+ghi cứng vào file của repo trong mục "Yêu cầu môi trường"). Bản chép nằm trong bucket của 1 project
+khác thì dùng được ngay, bỏ qua lệnh `buckets create` ở Bước 2; bản chép trên máy thì đưa vào bucket
+mới bằng `gcloud storage rsync -r <copy> gs://<new-bucket>`, sau đó
+`gcloud storage ls gs://<new-bucket>/` phải liệt kê các prefix `<serverName>/` ngay ở gốc bucket.
+Trước lệnh `kubectl apply -f k8s/data-layer/` của Bước 6, sửa `postgres-cluster.yaml` như ở bước 2,
+để Cluster mới restore từ bucket thay vì chạy `initdb`. Để chọn `serverName` mới, hãy liệt kê bucket
+đang chứa các backup, thay cho bucket ghi trong bước 2. Sau lệnh apply đó, chạy các lệnh chờ của
+bước 2, bước 3 và bước 4, rồi làm tiếp từ Bước 7; phần mở đầu của mục này không áp dụng, vì chưa có
+service nào chạy và Bước 8 sẽ khởi động chúng. Kafka ở đó bắt đầu rỗng, nên mọi message đã gửi nhưng
+chưa được consume tại thời điểm Postgres quay về đều mất, dù Kafka cũ sau đó có giao nó hay không;
+ngoài ra các gạch đầu dòng ở trên vẫn đúng. `deploy.sh` của Bước 8 khởi động cả 6 service cùng lúc,
+nên nếu inventory-service lên sau order-service vài phút, job saga reconciliation của order-service
+có thể bỏ cuộc với các order đang dở saga lúc đó trước khi inventory-service trả lời; khi đó hãy
+kiểm tra stock cần sửa tay như gạch đầu dòng cuối ở trên mô tả.
 
 ---
 
@@ -4020,7 +4066,7 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | GKE (Google Kubernetes Engine) | EKS (Elastic Kubernetes Service) | Control plane Kubernetes được quản lý. |
 | GKE Standard mode | EKS with self-managed/managed node groups | Tương đồng gần hơn của GKE Autopilot bên AWS là EKS + Fargate profile, không dùng trong tài liệu này. |
 | Zone (`us-central1-a`) / region (`us-central1`) | Availability Zone / Region | 1 zone là 1 vùng lỗi bên trong 1 region, tương tự AZ của AWS. Tuy nhiên cách đặt tên thì khác: AWS gán AZ vật lý vào tên 1 cách ngẫu nhiên theo từng account, nên `us-east-1a` có thể là AZ vật lý khác ở account khác (AZ ID như `use1-az1` mới là định danh ổn định); còn GCP không có tài liệu nào nói tên zone bị đổi ánh xạ theo từng project. `--zone=` ghim cluster và node pool ở đây; `--location=` chọn region cho GCS bucket. |
-| Zonal cluster | — (EKS has no zonal/regional tier) | Control plane của EKS luôn multi-AZ trong 1 region, và tính phí ~$0.10/giờ (~2.625₫/giờ) cho phiên bản Kubernetes trong thời gian hỗ trợ tiêu chuẩn, không có ưu đãi miễn phí nào — khác với GKE, vốn miễn phí phí này cho 1 cluster zonal mỗi billing account (1 yếu tố thật sự ảnh hưởng tới thiết kế chi phí, xem "Kiến trúc tổng quan"). |
+| Zonal cluster | — (EKS has no zonal/regional tier) | Control plane của EKS luôn multi-AZ trong 1 region, và tính phí ~$0.10/giờ (~2.625₫/giờ) cho phiên bản Kubernetes trong thời gian hỗ trợ tiêu chuẩn, không có ưu đãi miễn phí nào — khác với GKE, vốn không thu phí này cho 1 cluster zonal hoặc Autopilot mỗi billing account (1 yếu tố thật sự ảnh hưởng tới thiết kế chi phí, xem "Kiến trúc tổng quan"). |
 | Node pool | Managed node group | 1 tập hợp worker node dùng chung 1 cấu hình (loại máy, đĩa, taint). |
 | Node autoscaling (`--enable-autoscaling`, min 0) | Cluster Autoscaler / Karpenter | Thêm hoặc bớt node theo số pod đang chờ. Autoscaler của GKE có sẵn và cấu hình theo từng node pool; trên EKS bạn thường phải tự cài Cluster Autoscaler hoặc Karpenter. `--no-enable-autoscaling` tắt nó cho từng pool (cần làm trước khi resize pool đó bằng tay). |
 | Node pool resize (`gcloud container clusters resize --node-pool --num-nodes`) | Managed node group desired size (`eksctl scale nodegroup` / `aws eks update-nodegroup-config --scaling-config`) | Đặt số node của 1 node pool bằng tay, có thể về 0 để tạm dừng giữa các buổi làm việc (xem "Tạm dừng và bật lại cluster giữa các buổi làm việc"). GKE khuyến nghị không dùng nó cùng lúc với cluster autoscaler trên cùng 1 pool, nên phải tắt autoscaling trước. Managed node group của EKS cũng scale được về 0; ở đó Cluster Autoscaler đang chạy cũng sẽ giành lại số node đặt bằng tay. |
@@ -4045,22 +4091,23 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | Secrets Store CSI Driver + **GCP provider** | Secrets Store CSI Driver + **AWS provider** | Cùng 1 driver Kubernetes SIGs gốc (`secrets-store-csi-driver`); chỉ khác plugin theo từng cloud. |
 | Google Cloud Storage (GCS) bucket | S3 bucket | Object storage — ở đây là nơi Barman Cloud Plugin của CNPG lưu WAL/backup của Postgres (plugin này cũng hỗ trợ S3 trực tiếp). Việc restore từ đó (`bootstrap.recovery` của CNPG, xem "Khôi phục Postgres từ backup") giống 1 lần restore point-in-time của RDS: cả 2 luôn dựng 1 instance mới từ backup chứ không ghi đè lên instance đang có. Việc chép 1 bucket sang bucket khác hoặc ra 1 thư mục local, hay chép ngược lại (`gcloud storage rsync -r`), tương ứng với `aws s3 sync`, lệnh này mặc định đã đệ quy; `gcloud storage ls` và `gcloud storage rm --recursive` tương ứng với `aws s3 ls` và `aws s3 rm --recursive`. |
 | Artifact Registry | Elastic Container Registry (ECR) | Registry lưu image container — chứa 6 image service mà CI pipeline ở Bước 9 build và push. |
-| Artifact Registry immutable tags (`--immutable-tags`) | ECR tag immutability (`imageTagMutability: IMMUTABLE`) | Cả 2 đều từ chối lần push làm 1 tag đã có trỏ sang image khác. Artifact Registry chặt hơn: khi bật, không xóa hay gỡ tag được khỏi 1 image còn tag (dù làm tay hay qua cleanup policy), còn ECR vẫn cho xóa image và cho lifecycle policy dọn chúng. |
+| Artifact Registry immutable tags (`--immutable-tags`) | ECR tag immutability (`imageTagMutability: IMMUTABLE`) | Cả 2 đều từ chối lần push làm 1 tag đã có trỏ sang image khác. Artifact Registry chặt hơn: khi bật, không xoá hay gỡ tag được khỏi 1 image còn tag (dù làm tay hay qua cleanup policy), còn ECR vẫn cho xoá image và cho lifecycle policy dọn chúng. |
+| Artifact Registry cleanup policy (`set-cleanup-policies`) | ECR lifecycle policy | Cả 2 đều tự xoá image theo trạng thái tag, tuổi hoặc số lượng. Policy của tài liệu này chỉ xoá các manifest không có tag, không còn index nào tham chiếu và đã quá 7 ngày tuổi; image còn tag thì xoá bằng tay (xem "Xoá image cũ"). |
 | Access scopes (node pool / VM: `cloud-platform`, `devstorage.read_only`) | — (no direct equivalent) | Các OAuth scope kiểu cũ, gắn theo từng VM, giới hạn những gì service account gắn với VM được làm, chồng lên trên các IAM role của nó; pull từ Artifact Registry cần `devstorage.read_only` hoặc `cloud-platform` (scope sau giao toàn quyền quyết định cho IAM). Giới hạn gần nhất bên AWS là 1 IAM permissions boundary, đặt trên role chứ không theo từng instance. |
 | Google Managed Prometheus (GMP) | Amazon Managed Service for Prometheus (AMP) | Dịch vụ thu thập metric tương thích Prometheus được quản lý, mặc định bật sẵn trên cluster GKE Standard mới. Các pod `gmp-operator` và `collector` (mỗi node 1 pod) của nó chạy trong `gmp-system`. |
 | Cloud Monitoring / Cloud Logging | Amazon CloudWatch (metrics / Logs) | Nơi lưu metric và log được quản lý mà `gke-metrics-agent`, `fluentbit-gke` và `event-exporter-gke` ghi vào. Trên EKS, việc đẩy metric node/pod và log container sang CloudWatch phải bật thêm (Container Insights / add-on CloudWatch Observability). |
 | Logs Explorer (Cloud Logging's query page; Logging query language fields `textPayload`, `severity`) | Amazon CloudWatch Logs Insights | Nơi tài liệu này tìm log container (xem mục 11 của "Xử lý sự cố khi deploy"). 1 query trong Logs Explorer lọc theo các field của từng log entry, như `textPayload` (nội dung của 1 dòng không phải JSON) và `severity`; Logs Insights truy vấn log group bằng ngôn ngữ riêng dạng pipe (`fields`, `filter`, `sort`, …). GKE gán severity cho mỗi dòng log container không phải JSON theo stream của nó, INFO cho stdout và ERROR cho stderr; CloudWatch Logs không có field severity riêng, và Fluent Bit mà Container Insights chạy trên EKS chỉ ghi lại stream (`stream`: `stdout` hoặc `stderr`). |
 | GCP project | AWS account | Ranh giới cô lập tài nguyên, IAM và bật API; phần billing được gom về 1 billing account riêng (dòng kế tiếp). |
-| Billing account | AWS Organizations management (payer) account | Phương tiện thanh toán mà các project gắn vào, tách rời khỏi bản thân project: credit, quota và các ưu đãi miễn phí được tính theo billing account chứ không theo project — ưu đãi miễn phí của GKE là 1 khoản credit hàng tháng cho mỗi billing account, chỉ bù được phí cluster zonal/Autopilot (xem dòng Zonal cluster). Bên AWS không có sự tách bạch tương ứng dưới cấp account; thay vào đó consolidated billing gom nhiều account về 1 payer account. |
-| Free Trial ($300 credit for 90 days) | AWS Free plan (accounts created since 2025-07-15; legacy 12-month Free Tier for older ones) | Cả 2 đều là gói dùng thử dựa trên credit, có hạn kết thúc cứng. Gói của GCP kết thúc sau 90 ngày hoặc khi tiêu hết $300 (~7.875.000₫); khi đó tài nguyên bị dừng và, nếu không nâng cấp trong 30 ngày, bị xoá vĩnh viễn (xem mục "Yêu cầu môi trường"). Free plan của AWS cho $100–200 (~2.625.000–5.250.000₫) credit trong tối đa 6 tháng; khi hết, account bị đóng và AWS giữ dữ liệu 90 ngày: nâng cấp lên gói trả phí trong 90 ngày đó thì lấy lại quyền truy cập, nếu không account cùng tài nguyên bị xoá vĩnh viễn. |
-| Cloud Billing budget (`gcloud billing budgets create` / `update`) | AWS Budgets | Ngưỡng chi tiêu gửi cảnh báo (mặc định qua email); budget của tài liệu này không bao giờ dừng chi tiêu (xem "Cảnh báo ngân sách" trong mục "Yêu cầu môi trường"). Spend-cap budget của GCP tạm dừng việc dùng mới của 1 vài dịch vụ tính theo request (như Cloud Run và Gemini API) nhưng không bao giờ dừng VM hay disk đang chạy, nên không dừng được 1 cluster; AWS Budgets tự chạy được Budget Actions (vd áp 1 IAM policy, dừng EC2 instance). Ngoài ra, GCP cần 1 programmatic budget notification (gửi tới 1 topic Pub/Sub) cộng code của chính bạn. |
+| Billing account | AWS Organizations management (payer) account | Phương tiện thanh toán mà các project gắn vào, tách rời khỏi bản thân project: credit và các ưu đãi miễn phí được tính theo billing account chứ không theo project — ưu đãi miễn phí của GKE là 1 khoản credit hàng tháng cho mỗi billing account, chỉ bù được phí cluster zonal/Autopilot (xem dòng Zonal cluster). Bên AWS không có sự tách bạch tương ứng dưới cấp account; thay vào đó consolidated billing gom nhiều account về 1 payer account. |
+| Free Trial ($300 credit for 90 days) | AWS Free plan (accounts created since 2025-07-15; legacy 12-month Free Tier for older ones) | Cả 2 đều là gói dùng thử dựa trên credit, có hạn kết thúc cứng. Gói của GCP kết thúc sau 90 ngày hoặc khi tiêu hết $300 (~7.875.000₫); khi đó tài nguyên bị dừng và, nếu không nâng cấp trong 30 ngày, bị xoá vĩnh viễn (xem mục "Yêu cầu môi trường"). Trong thời gian dùng thử, tài khoản không xin tăng quota hay thêm GPU được. Free plan của AWS cho $100–200 (~2.625.000–5.250.000₫) credit trong tối đa 6 tháng; khi hết, account bị đóng và AWS giữ dữ liệu 90 ngày: nâng cấp lên gói trả phí trong 90 ngày đó thì lấy lại quyền truy cập, nếu không account cùng tài nguyên bị xoá vĩnh viễn. |
+| Free Tier (free monthly usage limits) | AWS Free Tier "Always free" offers | Cả 2 đều cho dùng miễn phí 1 số dịch vụ trong 1 hạn mức hàng tháng, kể cả với tài khoản trả phí; phần vượt quá bị tính tiền. Free Tier của GCP miễn phí control plane của 1 cluster GKE zonal hoặc Autopilot (xem dòng Zonal cluster) và 0,5 GB dung lượng Artifact Registry. |
+| Cloud Billing budget (`gcloud billing budgets create`) | AWS Budgets | Ngưỡng chi tiêu gửi cảnh báo (mặc định qua email); budget của tài liệu này không bao giờ dừng chi tiêu (xem "Cảnh báo ngân sách" trong mục "Yêu cầu môi trường"). Spend-cap budget của GCP tạm dừng việc dùng mới của 1 vài dịch vụ tính theo request (như Cloud Run và Gemini API) nhưng không bao giờ dừng VM hay disk đang chạy, nên không dừng được 1 cluster; AWS Budgets tự chạy được Budget Actions (vd áp 1 IAM policy, dừng EC2 instance). Ngoài ra, GCP cần 1 programmatic budget notification (gửi tới 1 topic Pub/Sub) cộng code của chính bạn. |
 | Billing account IAM roles (`roles/billing.admin`, `roles/billing.costsManager`) | IAM policies with AWS Budgets actions (`budgets:ModifyBudget`, `budgets:ViewBudget`) | Cần để tạo, sửa hoặc xoá budget (xem "Cảnh báo ngân sách"). GCP cấp các role này trên billing account, 1 resource tách khỏi project (xem dòng Billing account). AWS không có resource billing riêng: đó là các quyền IAM bình thường trong account sở hữu budget; 1 budget ở management (payer) account có thể theo dõi chi phí của cả organization. |
 | Pub/Sub | Amazon SNS (fan-out) / Amazon SQS (queue) | Tài liệu này không dùng; đây là kênh mà programmatic budget notification được gửi tới. 1 budget của AWS cũng có thể gửi thông báo tới 1 topic SNS. |
-| Cost breakdown report (Console → Billing → Cost breakdown) | AWS Bills page (Billing and Cost Management → Bills) | 1 report billing có sẵn, đi từ chi phí sử dụng (usage cost) qua từng dòng savings ("Free tier usage", "Promotional credits", "Spending-based discounts", …) tới tổng, lọc được theo project, dịch vụ và khoảng thời gian (charge period hoặc billing period); các link của nó mở Reports — biểu đồ chi tiêu tương tác của GCP (tương ứng AWS Cost Explorer) — với cùng bộ lọc. Tài liệu này chỉ dùng nó cho lần kiểm tra 1 lần duy nhất rằng phí control plane của GKE đã được bù (xem "Cảnh báo ngân sách"). Tab Savings của trang Bills bên AWS cũng liệt kê credit, Savings Plans và các khoản giảm giá khác của 1 kỳ billing theo từng loại, mỗi loại có chi tiết theo dịch vụ. |
-| Billing credit types (`PROMOTION`, `FREE_TIER`, `SUSTAINED_USAGE_DISCOUNT`, `DISCOUNT`) | AWS Budgets "Charge type" filter (Credit, Refund, …) | Quyết định budget trừ những credit nào khỏi chi tiêu. GCP chọn được từng loại credit, nhờ vậy budget của tài liệu này trừ free tier của các dịch vụ (`FREE_TIER`), sustained use discount (`SUSTAINED_USAGE_DISCOUNT`) và ưu đãi miễn phí của GKE (nằm ở loại `DISCOUNT`) mà không trừ credit `PROMOTION` của Free Trial; budget của AWS tính hoặc bỏ credit như 1 charge type Credit duy nhất, còn các khoản giảm giá thì qua cost metric được chọn (net unblended và net amortized cost là chi phí sau giảm giá). Sustained use discount không có tương đương bên AWS: Savings Plans và Reserved Instances đều cần cam kết trước. |
+| Cloud Billing Reports (Console → Billing → Reports; SKU) | AWS Cost Explorer (usage type) | Biểu đồ chi tiêu tương tác theo thời gian, lọc được theo project và dịch vụ, nhóm được theo SKU, tức đơn vị tính tiền của 1 dịch vụ (ví dụ 1 core-hour E2 hay 1 GB-tháng của 1 loại đĩa). Tài liệu này dùng nó để tìm khoản nào đang bị tính tiền khi có cảnh báo budget bất ngờ (xem "Cảnh báo ngân sách"). Cost Explorer cũng lọc và nhóm chi phí theo dịch vụ, account hoặc usage type, thứ gần với SKU nhất bên AWS. |
 | Organization policy (`iam.automaticIamGrantsForDefaultServiceAccounts`) | AWS Organizations policies (SCPs, declarative policies) | Các ràng buộc đặt ở cấp organization, folder hoặc project, giới hạn cấu hình mà các project bên dưới được phép dùng. Constraint này ngăn GCP tự động cấp role Editor cho các service account mặc định, và được enforce mặc định với các organization tạo từ ngày 3/5/2024 trở đi (xem dòng Compute Engine default service account); Google hiện khuyến nghị constraint chặt hơn `iam.managed.preventPrivilegedBasicRolesForDefaultServiceAccounts`, chặn cả việc cấp Editor hoặc Owner cho chúng về sau. 1 project không thuộc organization nào — như project của tài liệu này — thì không có organization policy, nên service account compute mặc định của nó vẫn giữ role Editor được cấp tự động. Bên AWS, SCP giới hạn quyền mà các account được dùng, còn declarative policy enforce cấu hình dịch vụ; cả 2 đều không có constraint tương đương, vì AWS không tạo role mặc định nào để cấp. |
-| Google Cloud console (Console → Billing) | AWS Management Console (Billing and Cost Management console) | Giao diện web. Tài liệu này chỉ dùng nó cho những gì `gcloud` không hiển thị: số credit và số ngày còn lại của Free Trial (Billing → Overview) và lần kiểm tra 1 lần duy nhất trong report Cost breakdown (xem dòng Cost breakdown report). Các trang Billing của nó hiển thị từng billing account một, lọc được theo project; console Billing and Cost Management của AWS hiển thị chi phí của account đang đăng nhập, hoặc, từ management account của 1 organization, chi phí của mọi member account. |
-| `gcloud` CLI | `aws` CLI + `eksctl` | GCP gộp thao tác cluster vào `gcloud container clusters`; các thao tác riêng cho EKS bên AWS thường cần thêm `eksctl` (hoặc Terraform) cùng với CLI `aws` gốc. Được cài dưới dạng Google Cloud CLI, 1 trong các công cụ Google gộp dưới tên Google Cloud SDK (cùng với các thư viện client) — vì thế mới có thư mục cài đặt `Cloud SDK` và các biến môi trường `CLOUDSDK_*` như `CLOUDSDK_PYTHON` (xem mục "Yêu cầu môi trường"); `gke-gcloud-auth-plugin` là 1 trong các component tùy chọn của nó. Nó tự mang theo Python trên Windows và Linux x86_64; trên macOS, installer sẽ cài 1 bản nếu cần. Bên AWS, 1 "SDK" là 1 thư viện client theo từng ngôn ngữ; CLI `aws` được cài riêng. |
+| Google Cloud console (Console → Billing) | AWS Management Console (Billing and Cost Management console) | Giao diện web. Các trang Billing của nó hiển thị từng billing account một, lọc được theo project. Tài liệu này chỉ dùng chúng cho những gì `gcloud` không hiển thị: số credit và số ngày còn lại của Free Trial (Billing → Overview), và khoản nào đang bị tính tiền khi có cảnh báo budget bất ngờ (Billing → Reports). Console Billing and Cost Management của AWS hiển thị chi phí của account đang đăng nhập, hoặc, từ management account của 1 organization, chi phí của mọi member account. |
+| `gcloud` CLI | `aws` CLI + `eksctl` | GCP gộp thao tác cluster vào `gcloud container clusters`; các thao tác riêng cho EKS bên AWS thường cần thêm `eksctl` (hoặc Terraform) cùng với CLI `aws` gốc. Được cài dưới dạng Google Cloud CLI, 1 trong các công cụ Google gộp dưới tên Google Cloud SDK (cùng với các thư viện client) — vì thế mới có thư mục cài đặt `Cloud SDK` và các biến môi trường `CLOUDSDK_*` như `CLOUDSDK_PYTHON` (xem mục "Yêu cầu môi trường"); `gke-gcloud-auth-plugin` là 1 trong các component tuỳ chọn của nó. Nó tự mang theo Python trên Windows và Linux x86_64; trên macOS, installer sẽ cài 1 bản nếu cần. Bên AWS, 1 "SDK" là 1 thư viện client theo từng ngôn ngữ; CLI `aws` được cài riêng. |
 | `gcloud services enable` (API enablement) | — (no per-service enablement) | GCP yêu cầu bật API của từng dịch vụ cho mỗi project; các dịch vụ AWS nhìn chung dùng được mà không cần bước bật riêng (vài tính năng, như Region opt-in, vẫn cần opt-in). |
 | `gke-gcloud-auth-plugin` | `aws eks get-token` (via the `aws` CLI) | Plugin exec-credential của kubectl, đổi credential cloud thành token xác thực với cluster. `gcloud container clusters get-credentials` tương ứng với `aws eks update-kubeconfig`. |
 | `netd` + GKE's default (non-Dataplane V2) datapath | `aws-node` (Amazon VPC CNI plugin) | DaemonSet networking riêng của từng cloud, chạy trên mỗi node. `netd` thiết lập pod networking của node — sinh CNI spec cho plugin PTP từ PodCIDR của node và quản lý việc chuyển hướng gói tin trên node; GKE chạy nó khi bật Workload Identity Federation for GKE (bật ở đây), intranode visibility hoặc dual-stack. `aws-node` làm nhiều hơn — nó còn cấp cho pod IP thật trong VPC lấy từ ENI. Lưu ý là không có gì trên cluster này thực thi NetworkPolicy: với cluster không dùng Dataplane V2, việc đó cần `--enable-network-policy`, cờ này cài Calico (`calico-node`) và mặc định tắt. Dataplane V2 của GKE (eBPF/Cilium, không dùng ở đây) mới là tương đồng gần của việc chạy Cilium trên EKS. |
@@ -4069,11 +4116,6 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | `kube-dns`, `kube-proxy`, `metrics-server` | CoreDNS, `kube-proxy`, metrics-server (EKS add-ons) | Các pod hệ thống còn lại mà GKE cài sẵn và tự nâng phiên bản giúp bạn. DNS mặc định của cluster GKE là `kube-dns` chứ không phải CoreDNS. EKS cũng cài sẵn CoreDNS và `kube-proxy` theo mặc định, nhưng dưới dạng add-on mà bạn tự nâng phiên bản; `metrics-server` thì cluster EKS không cài mặc định (`eksctl` bản mới thêm nó như 1 add-on của EKS; nếu không, đó là community add-on bạn tự thêm), còn GKE cài sẵn và tự chỉnh kích thước nó. |
 | GKE Ingress load balancer (`l7-default-backend`) | AWS Load Balancer Controller (ALB) | Tạo HTTP(S) load balancer từ 1 Ingress. GKE tự chạy controller giúp bạn; trên EKS bạn tự cài. `l7-default-backend` (backend trả 404) không có pod tương đương bên ALB. |
 | `BackendConfig` (GKE CRD) | AWS Load Balancer Controller annotations (e.g. `alb.ingress.kubernetes.io/healthcheck-path`) | Cấu hình load balancer theo từng Service (health check, timeout, Cloud CDN, Cloud Armor, IAP, …), gắn vào Service bằng annotation `cloud.google.com/backend-config`. Với controller của AWS, các cấu hình tương đương của ALB (health check, WAF, xác thực OIDC/Cognito, …) là annotation đặt trên Ingress hoặc trên chính Service, annotation của Service được ưu tiên; không có resource riêng chứa cấu hình theo từng Service, và CDN là 1 dịch vụ riêng (CloudFront). |
-
-**Ghi chú**: tài khoản GCP của dự án này đang ở dạng Free Trial, chặn hết mọi yêu cầu tăng quota
-(bên AWS, Service Quotas cấp account, cho phép xin tăng qua support case). Cách né quota-cạn dùng
-trong tài liệu này (vd dùng `pd-standard` thay vì `pd-balanced` cho `stateless-pool`, xem Bước 1)
-là đặc thù của giới hạn Free Trial đó, không phải khác biệt chung giữa GCP và AWS.
 
 ---
 
@@ -4088,10 +4130,6 @@ là đặc thù của giới hạn Free Trial đó, không phải khác biệt c
   như vậy quanh 1 đĩa `Released` không được hướng dẫn ở đây. Hãy khôi phục từ bucket.
 - Backup dữ liệu của Kafka — nó chỉ chứa các message saga đang chuyển giữa các service (xem mục
   "Yêu cầu môi trường" để biết mất chúng thì phải sửa tay những gì).
-- Chính sách dọn dẹp Artifact Registry — tag content-hash không bao giờ trùng hay bị ghi đè, nên
-  registry chỉ có tăng lên; không có gì ở đây xoá 1 image cũ khi không còn release nào đang deploy
-  tham chiếu tới nó nữa. Khi đã bật immutable tags (Bước 9), cleanup policy cũng không xóa được
-  image còn tag, nên 1 policy như vậy còn cần tắt immutability, hoặc xử lý tag cũ theo cách khác.
 - Việc deploy frontend: image container và Helm chart cho app Angular, 1 workflow CI cho frontend,
   và Ingress công khai (`/` tới frontend, `/api/*` tới gateway, kèm 1 `BackendConfig` health check
   cho mỗi Service backend). Cho tới lúc đó mọi Service chỉ dùng được bên trong cluster, và không có
