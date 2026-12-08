@@ -109,7 +109,7 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
   account before then. Without an upgrade, all resources are stopped when the trial ends and
   permanently deleted 30 days later. Upgrading within those 30 days might recover them, but Google
   doesn't promise it.
-- Postgres is backed up to a GCS bucket (see "Restoring Postgres from a backup"), but Kafka's data
+- Postgres is backed up to a GCS bucket (see "Restoring Postgres from a backup"). Kafka's data
   has no backup: it only carries saga messages in transit, and losing it loses those not yet
   consumed. order-service's saga reconciliation re-sends the command of an order left waiting on a
   reserve or commit reply, but only 3 times, a minute or so apart, and re-sends made while Kafka is
@@ -196,8 +196,8 @@ budgets="$(gcloud billing budgets list --billing-account="${billing_account:?run
 If the block stops because budgets with this name already exist, delete each one listed in the error
 with `gcloud billing budgets delete <name>`, then rerun the block.
 
-While it runs, the cluster costs about $0.15 (~4,000₫) an hour. If an alert comes sooner than the
-hours you've run it would explain, first check that it wasn't left running: while it is paused,
+While it runs, the cluster costs about $0.15 (~4,000₫) an hour. If an alert comes sooner than your
+own use of the cluster would explain, first check that it wasn't left running: while it is paused,
 `gcloud compute instances list --filter="name~^gke-cafe-cluster-"` lists no instances. Next, check
 that the billing account has no second cluster, because GKE's free tier covers the control-plane fee
 of only one. `$billing_account` comes from this section's first block, so in a new shell, rerun that
@@ -258,8 +258,13 @@ gcloud container node-pools create stateless-pool \
 gcloud container node-pools delete default-pool --cluster=cafe-cluster --zone=us-central1-a --quiet
 ```
 
-`stateless-pool` uses `pd-standard`, which costs less than half as much as `pd-balanced`: $0.04
-(~1,050₫) instead of $0.10 (~2,625₫) per GB a month.
+`stateful-pool` sets its boot disk to GKE's defaults, `pd-balanced` at 100 GB. `stateless-pool`'s
+boot disk is `pd-standard`, which costs less than half as much: $0.04 (~1,050₫) instead of $0.10
+(~2,625₫) per GB a month. A boot disk holds the node's OS, container images and logs, as well as the
+containers' writable layers and the pods' `emptyDir` volumes. Postgres's and Kafka's data live on
+their own 5 GB `pd-standard` disks, so the boot disk's type doesn't affect them. Postgres's disk
+comes from the project's `cafe-postgres-retain` StorageClass (Step 6), and Kafka's from GKE's
+built-in `standard` one.
 
 ---
 
@@ -483,10 +488,10 @@ exact pattern.
 Four files, applied directly with `kubectl` — never wrapped into a Helm chart:
 
 - [postgres-storageclass.yaml](https://github.com/tanhutminh/cafe-microservice-project/blob/master/k8s/data-layer/postgres-storageclass.yaml) — a dedicated
-  `Retain`-policy StorageClass for Postgres's PVC (GKE's built-in classes are all `Delete`;
-  Postgres is this app's source of truth, so its disk must survive even a mistaken PVC/Cluster
-  deletion). Getting data back from such a kept disk is a manual last resort; the supported way
-  back is the object-store backups (see "Restoring Postgres from a backup").
+  `Retain`-policy StorageClass, `cafe-postgres-retain`, for Postgres's PVC (GKE's built-in classes
+  are all `Delete`; Postgres is this app's source of truth, so its disk must survive even a mistaken
+  PVC/Cluster deletion). Getting data back from such a kept disk is a manual last resort; the
+  supported way back is the object-store backups (see "Restoring Postgres from a backup").
 - [postgres-cluster.yaml](https://github.com/tanhutminh/cafe-microservice-project/blob/master/k8s/data-layer/postgres-cluster.yaml) — the CNPG `Cluster` and its databases and roles:
   - the `Cluster` bootstraps `auth_db` at creation (a `Cluster` can only bootstrap one database);
   - 4 `Database` CRs create the other services' databases;
@@ -1393,36 +1398,53 @@ out each service's 5 newest images. Images that a ReplicaSet still references ar
 because resuming the cluster or rolling back can pull them again:
 
 ```bash
-old_images=""
-used=$(kubectl get replicaset -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.items[*].spec.template.spec.containers[*].image}') &&
-  { [[ -n $used ]] || { echo "no ReplicaSet found in the cafe namespace: deploy first (Step 8)" >&2; false; }; } &&
-  old_images=$(gcloud artifacts docker images list us-central1-docker.pkg.dev/cafe-microservices/cafe-images --include-tags --filter='tags:*' --sort-by=~createTime --format='value(package,tags)' |
-    tr -d '\r' | awk -v used="$used" '++count[$1] > 5 && !index(used, $1 ":" $2) {print $1 ":" $2}') &&
-  printf '%s\n' "$old_images"
+list_old_images() {
+  local used tags
+  used=$(kubectl get replicaset -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.items[*].spec.template.spec.containers[*].image}') || return
+  [[ -n $used ]] || { echo "no ReplicaSet found in the cafe namespace: deploy first (Step 8)" >&2; return 1; }
+  tags=$(gcloud artifacts docker images list us-central1-docker.pkg.dev/cafe-microservices/cafe-images --include-tags --filter='tags:*' --sort-by=~createTime --format='value(package,tags)') ||
+    { echo "listing the registry's images failed (see the error above)" >&2; return 1; }
+  printf '%s\n' "$tags" | tr -d '\r' | awk -v used="$used" '++count[$1] > 5 && !index(used, $1 ":" $2) {print $1 ":" $2}'
+}
+old_images=$(list_old_images) && printf '%s\n' "${old_images:-nothing to delete}"
 ```
 
 Read the list before going on: a deletion can't be undone, and `deploy.sh` refuses to deploy a
 commit if any of its images is gone.
 
-Run the next block in the same shell. It turns immutable tags off, because a tagged image can't be
-deleted while they are on, then deletes the listed images and turns immutable tags back on. Don't
-merge or deploy from the moment you run the listing block until this one finishes; if you have,
-rerun the listing block first:
+Run the next block in the same shell. From the moment you run the first block until the second one
+finishes, don't merge, deploy or start a `backend-ci` run on `master`. A deploy could start using an
+image on the list. A merge starts a `backend-ci` run, and a CI push could move an existing tag while
+the second block has immutable tags off. If you did any of these meanwhile, wait until no
+`backend-ci` run on `master` is queued or in progress (the GitHub repository's Actions tab shows
+them), then run the first block again. Right before you run the second block, make sure none is
+queued or in progress.
+
+The second block lists the images again first, and stops if the list has changed since you read it,
+e.g. after `backend-ci` pushed new images, or after a deploy. Then it turns immutable tags off,
+because a tagged image can't be deleted while they are on. It deletes the listed images, prints how
+many it deleted and how many failed, and turns immutable tags back on:
 
 ```bash
-[[ -n ${old_images:?nothing to delete, or the block above has not run in this shell} ]] &&
+[[ -n ${old_images:?nothing to delete, or the block above failed or has not run in this shell} ]] &&
+  relisted=$(list_old_images) &&
+  { [[ $relisted == "$old_images" ]] || { echo "the list has changed since the block above ran: run that block again and read the new list" >&2; false; }; } &&
+  deleted=0 && failed=0 &&
   gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --no-immutable-tags &&
-  for image in $old_images; do gcloud artifacts docker images delete "$image" --quiet; done
+  for image in $old_images; do if gcloud artifacts docker images delete "$image" --quiet; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi; done &&
+  echo "images deleted: $deleted, failed: $failed"
 gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --immutable-tags
 gcloud artifacts repositories describe cafe-images --location=us-central1 --project=cafe-microservices --format='value(dockerConfig.immutableTags)'
 ```
 
-The last command must print `True`. If it doesn't, rerun the last two commands.
+The last command must print `True`. If it doesn't, or you stopped the block with Ctrl+C, run the
+last two commands again: immutable tags may still be off. If some deletions failed, read gcloud's
+errors above the count, then run both blocks again.
 
-The block deletes only each image's tag and index (the list of its manifests). The rest of the image
-stays in the registry as manifests, so the registry doesn't shrink right away. The cleanup policy
-set in "GCP setup" deletes those manifests within about a day if they are older than 7 days, or
-about a day after they reach that age if not. Only then is the space freed.
+The second block deletes only each image's tag and index (the list of its manifests). The rest of
+the image stays in the registry as manifests, so the registry doesn't shrink right away. The cleanup
+policy set in "GCP setup" deletes those manifests within about a day if they are older than 7 days,
+or about a day after they reach that age if not. Only then is the space freed.
 
 To check that the policy is set, run
 `gcloud artifacts repositories list-cleanup-policies cafe-images --location=us-central1 --project=cafe-microservices`.
@@ -2010,7 +2032,7 @@ the Notes column for where the mapping breaks down.
 | GKE node allocatable reservation (1060 mCPU on shared-core E2) | EKS `kube-reserved` (node bootstrap defaults) | Both carve a fixed slice off each node for system components. GKE publishes one tiered CPU formula for all machine types (6% of the first core, 1% of the next core, 0.5% of the next 2 cores, 0.25% of anything above 4 cores) and overrides it with a flat 1060 mCPU on shared-core E2 types; EKS's optimized AMI applies that same tiered CPU formula at node bootstrap, with no shared-core exception. Only CPU lines up — each side computes its memory reservation differently. See "GKE system pods added automatically per node". |
 | Spot VM | EC2 Spot Instance | Same mechanism: spare capacity at a discount, reclaimable with short notice. |
 | Zone resource stock-out (`ZONE_RESOURCE_POOL_EXHAUSTED`) | EC2 insufficient capacity (`InsufficientInstanceCapacity`) | The zone temporarily has no spare capacity for the requested machine type, so creating a VM — here, a node pool resize or an autoscaler scale-up — fails with `ZONE_RESOURCE_POOL_EXHAUSTED` (or `…_WITH_DETAILS`). It isn't a quota error (those read `QUOTA_EXCEEDED`), so waiting and retrying is the fix. EC2 returns `InsufficientInstanceCapacity` in the same situation. |
-| Persistent Disk (`pd-standard`/`pd-balanced`/`pd-ssd`) | EBS (`gp2`/`gp3`/`io1`/`io2`/`st1`/`sc1`) | Network-attached block storage tiers; `pd-standard` ≈ `st1`/`sc1` (HDD), `pd-balanced` ≈ `gp3`, `pd-ssd` sits roughly between `gp3` and `io1`/`io2` (no exact match); `pd-extreme` (not used here) is the closest analogue of the provisioned-IOPS `io1`/`io2`. A `Retain`-policy PV's disk outlives the PV and is deleted by hand with `gcloud compute disks delete`, like an EBS volume with `aws ec2 delete-volume`. |
+| Persistent Disk (`pd-standard`/`pd-balanced`/`pd-ssd`) | EBS (`gp2`/`gp3`/`io1`/`io2`/`st1`/`sc1`) | Network-attached block storage tiers; `pd-standard` ≈ `st1`/`sc1` (HDD), `pd-balanced` ≈ `gp3`, `pd-ssd` sits roughly between `gp3` and `io1`/`io2` (no exact match); `pd-extreme` (not used here) is the closest analogue of the provisioned-IOPS `io1`/`io2`. A `Retain`-policy PV's disk outlives the PV and is deleted by hand with `gcloud compute disks delete`, like an EBS volume with `aws ec2 delete-volume`. A node's boot disk (`--disk-type`/`--disk-size` on a node pool) is a Persistent Disk too (or a Hyperdisk, on machine types that support it), like the EBS root volume of an EC2 instance; an EKS managed node group sets the root volume's size with `diskSize`, and its volume type only through a launch template. |
 | PD CSI driver (`pdcsi-node`) + built-in StorageClasses (`standard-rwo` default, `standard`) | EBS CSI driver (EKS add-on) + StorageClasses (legacy in-tree `gp2`, not default on new clusters since EKS 1.30; a `gp3` class — the EBS CSI add-on's optional default, or one you create) | Provisions PersistentVolumes from block storage (the Persistent Disk row covers the disk tiers). `standard-rwo` (`pd-balanced`) is CSI-native and binds `WaitForFirstConsumer`; `standard` (`pd-standard`) is the counterpart of EKS's legacy `gp2` class by provisioner, not disk type: both keep an in-tree provisioner name (`kubernetes.io/gce-pd`, `kubernetes.io/aws-ebs`) that CSI migration routes to the CSI driver. Unlike `gp2`, which binds `WaitForFirstConsumer`, `standard` binds `Immediate`. Kafka's volumes and the restore rehearsal use `standard`; all built-in classes reclaim `Delete`. GKE ships the driver preinstalled; on EKS it is an add-on that needs its own IAM setup. |
 | Workload Identity Federation | IAM Roles for Service Accounts (IRSA) / EKS Pod Identity | Both let a pod assume a cloud IAM identity with no static key. IRSA wires this through an OIDC provider registered against the cluster; EKS Pod Identity (newer) simplifies the same idea. The workload pool (`<project>.svc.id.goog`, used in `serviceAccount:<pool>[ns/ksa]` members) is the trust anchor, like the IAM OIDC provider in IRSA; Pod Identity has no counterpart. GCP creates the pool automatically, once per project. |
 | Workload Identity Federation **for external identities** (GitHub Actions OIDC, Step 9) | IAM OIDC identity provider + `AssumeRoleWithWebIdentity` | Same underlying mechanism as the row above, but the caller is a GitHub Actions run authenticated via its own OIDC token, not a Kubernetes pod — no per-pod/per-node component involved, just a workload identity pool + provider + one IAM binding. AWS's IAM OIDC identity provider plays the same trust-anchor role as the pool. |
@@ -2027,7 +2049,7 @@ the Notes column for where the mapping breaks down.
 | Google Cloud Storage (GCS) bucket | S3 bucket | Object storage — here, where CNPG's Barman Cloud Plugin archives Postgres WAL/backups (the plugin supports S3 natively too). Restoring from it (CNPG `bootstrap.recovery`, see "Restoring Postgres from a backup") works like an RDS point-in-time restore: both always build a new instance from the backups instead of overwriting the existing one. Copying a bucket to another bucket or a local directory, or back (`gcloud storage rsync -r`), corresponds to `aws s3 sync`, which recurses by default; `gcloud storage ls` and `gcloud storage rm --recursive` correspond to `aws s3 ls` and `aws s3 rm --recursive`. |
 | Artifact Registry | Elastic Container Registry (ECR) | Container image registry holding the 6 service images Step 9's CI pipeline builds and pushes. |
 | Artifact Registry immutable tags (`--immutable-tags`) | ECR tag immutability (`imageTagMutability: IMMUTABLE`) | Both refuse a push that would move an existing tag to a different image. Artifact Registry goes further: a tagged image can't be deleted or untagged (by hand or by a cleanup policy) while the setting is on, whereas ECR still lets you delete images and expire them with lifecycle policies. |
-| Artifact Registry cleanup policy (`set-cleanup-policies`) | ECR lifecycle policy | Both delete images automatically by tag state, age or count. This guide's policy deletes only untagged manifests that no index references, once they are older than 7 days; tagged images are removed by hand (see "Removing old images"). |
+| Artifact Registry cleanup policy (`set-cleanup-policies`) | ECR lifecycle policy | Both delete images automatically by tag state, age or count. This guide's policy deletes only untagged manifests that no index references, once they are older than 7 days; tagged images are removed by hand (see "Removing old images"). A keep policy (`mostRecentVersions`, not used here) exempts each package's newest N versions from the delete policies; combined with a delete policy, it works like an ECR lifecycle rule that expires images past a count (`countType: imageCountMoreThan`). |
 | Access scopes (node pool / VM: `cloud-platform`, `devstorage.read_only`) | — (no direct equivalent) | Legacy per-VM OAuth scopes that cap what the attached service account can do on top of its IAM roles; pulling from Artifact Registry needs `devstorage.read_only` or `cloud-platform` (the latter defers entirely to IAM). The closest AWS cap is an IAM permissions boundary, set on the role rather than per instance. |
 | Google Managed Prometheus (GMP) | Amazon Managed Service for Prometheus (AMP) | Managed Prometheus-compatible metrics collection, enabled by default on a new GKE Standard cluster. Its `gmp-operator` and per-node `collector` pods run in `gmp-system`. |
 | Cloud Monitoring / Cloud Logging | Amazon CloudWatch (metrics / Logs) | The managed metric and log stores that `gke-metrics-agent`, `fluentbit-gke` and `event-exporter-gke` write to. On EKS, sending node/pod metrics and container logs to CloudWatch is opt-in (Container Insights / the CloudWatch Observability add-on). |
@@ -2058,6 +2080,10 @@ the Notes column for where the mapping breaks down.
 
 - Automating "Pausing and resuming the cluster between sessions" (a CD/teardown workflow or a
   scheduled job).
+- Automating "Removing old images" (a CD workflow step or a scheduled job). Cleanup policies don't
+  fit this job. While immutable tags are on, a cleanup policy can't delete a tagged image. Even with
+  immutable tags off, a delete policy would also remove an older image a ReplicaSet still
+  references: a `mostRecentVersions` keep policy only exempts each package's newest N versions.
 - Verifying the backups automatically: "Rehearsing a restore" is an occasional manual check, not
   a scheduled job that restores and compares on its own.
 - Recovering Postgres straight from the `Retain`-policy disk a deleted `Cluster` leaves behind:
@@ -2181,7 +2207,7 @@ mục "Yêu cầu môi trường").
   (~7.875.000₫) credit, nên hãy nâng cấp tài khoản trước lúc đó. Nếu không nâng cấp, mọi tài nguyên
   bị dừng khi hết hạn, rồi bị xoá vĩnh viễn sau 30 ngày. Nâng cấp trong 30 ngày đó có thể lấy lại
   được chúng, nhưng Google không cam kết.
-- Postgres được backup lên 1 bucket GCS (xem "Khôi phục Postgres từ backup"), nhưng dữ liệu của
+- Postgres được backup lên 1 bucket GCS (xem "Khôi phục Postgres từ backup"). Dữ liệu của
   Kafka không có backup nào: nó chỉ chứa các message saga đang chuyển giữa các service, và mất nó là
   mất các message chưa được consume. Job saga reconciliation của order-service gửi lại lệnh của
   order đang chờ reply cho lệnh reserve hoặc commit, nhưng chỉ 3 lần, cách nhau khoảng 1 phút, và
@@ -2268,8 +2294,8 @@ budgets="$(gcloud billing budgets list --billing-account="${billing_account:?run
 Nếu block dừng vì đã có budget cùng tên, xoá từng budget được liệt kê trong thông báo lỗi bằng
 `gcloud billing budgets delete <name>`, rồi chạy lại block.
 
-Khi chạy, cluster tốn khoảng $0.15 (~4.000₫) mỗi giờ. Nếu cảnh báo tới sớm hơn mức mà số giờ bạn đã
-chạy cluster giải thích được, trước hết hãy kiểm tra xem có quên tạm dừng cluster không: khi cluster
+Khi chạy, cluster tốn khoảng $0.15 (~4.000₫) mỗi giờ. Nếu cảnh báo tới sớm hơn mức mà chính việc bạn
+dùng cluster giải thích được, trước hết hãy kiểm tra xem có quên tạm dừng cluster không: khi cluster
 đã tạm dừng, `gcloud compute instances list --filter="name~^gke-cafe-cluster-"` không liệt kê
 instance nào. Tiếp theo, kiểm tra xem billing account có cluster thứ 2 không, vì ưu đãi miễn phí của
 GKE chỉ bù phí control plane của 1 cluster. `$billing_account` được đặt ở block đầu tiên của mục
@@ -2329,8 +2355,13 @@ gcloud container node-pools create stateless-pool \
 gcloud container node-pools delete default-pool --cluster=cafe-cluster --zone=us-central1-a --quiet
 ```
 
-`stateless-pool` dùng `pd-standard`, loại đĩa có giá chưa tới 1 nửa giá `pd-balanced`: $0.04
-(~1.050₫) thay vì $0.10 (~2.625₫) cho mỗi GB mỗi tháng.
+`stateful-pool` đặt boot disk theo mặc định của GKE, `pd-balanced` 100 GB. Boot disk của
+`stateless-pool` là `pd-standard`, loại đĩa có giá chưa tới 1 nửa giá `pd-balanced`: $0.04 (~1.050₫)
+thay vì $0.10 (~2.625₫) cho mỗi GB mỗi tháng. 1 boot disk chứa OS, các container image và log của
+node, cùng với các writable layer của container và các volume `emptyDir` của pod. Dữ liệu của
+Postgres và Kafka nằm trên các đĩa `pd-standard` 5 GB riêng, nên loại boot disk không ảnh hưởng tới
+chúng. Đĩa của Postgres được tạo từ StorageClass `cafe-postgres-retain` của project (Bước 6), còn
+đĩa của Kafka được tạo từ class `standard` dựng sẵn của GKE.
 
 ---
 
@@ -2554,11 +2585,11 @@ và [gateway/application.yml](https://github.com/tanhutminh/cafe-microservice-pr
 4 file, áp dụng trực tiếp bằng `kubectl` — không bao giờ đóng gói vào Helm chart:
 
 - [postgres-storageclass.yaml](https://github.com/tanhutminh/cafe-microservice-project/blob/master/k8s/data-layer/postgres-storageclass.yaml) — 1 StorageClass
-  riêng với policy `Retain` cho PVC của Postgres (các class dựng sẵn của GKE đều là
-  `Delete`; Postgres là nguồn dữ liệu gốc của app này, nên đĩa của nó phải sống sót kể cả khi
-  PVC/Cluster bị xoá nhầm). Lấy lại dữ liệu từ 1 đĩa được giữ lại như vậy chỉ là cách làm tay,
-  bất đắc dĩ; đường khôi phục được hỗ trợ là các backup trên object store (xem "Khôi phục
-  Postgres từ backup").
+  riêng, `cafe-postgres-retain`, với policy `Retain` cho PVC của Postgres (các class dựng sẵn của
+  GKE đều là `Delete`; Postgres là nguồn dữ liệu gốc của app này, nên đĩa của nó phải sống sót kể cả
+  khi PVC/Cluster bị xoá nhầm). Lấy lại dữ liệu từ 1 đĩa được giữ lại như vậy chỉ là cách làm tay,
+  bất đắc dĩ; đường khôi phục được hỗ trợ là các backup trên object store (xem "Khôi phục Postgres
+  từ backup").
 - [postgres-cluster.yaml](https://github.com/tanhutminh/cafe-microservice-project/blob/master/k8s/data-layer/postgres-cluster.yaml) — CNPG `Cluster` cùng các database và role của nó:
   - `Cluster` bootstrap `auth_db` ngay lúc tạo (1 `Cluster` chỉ bootstrap được 1 database);
   - 4 `Database` CR tạo database cho các service còn lại;
@@ -3467,33 +3498,51 @@ image mới nhất của mỗi service. Các image mà 1 ReplicaSet còn tham ch
 bật lại cluster hoặc rollback có thể pull lại chúng:
 
 ```bash
-old_images=""
-used=$(kubectl get replicaset -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.items[*].spec.template.spec.containers[*].image}') &&
-  { [[ -n $used ]] || { echo "no ReplicaSet found in the cafe namespace: deploy first (Step 8)" >&2; false; }; } &&
-  old_images=$(gcloud artifacts docker images list us-central1-docker.pkg.dev/cafe-microservices/cafe-images --include-tags --filter='tags:*' --sort-by=~createTime --format='value(package,tags)' |
-    tr -d '\r' | awk -v used="$used" '++count[$1] > 5 && !index(used, $1 ":" $2) {print $1 ":" $2}') &&
-  printf '%s\n' "$old_images"
+list_old_images() {
+  local used tags
+  used=$(kubectl get replicaset -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.items[*].spec.template.spec.containers[*].image}') || return
+  [[ -n $used ]] || { echo "no ReplicaSet found in the cafe namespace: deploy first (Step 8)" >&2; return 1; }
+  tags=$(gcloud artifacts docker images list us-central1-docker.pkg.dev/cafe-microservices/cafe-images --include-tags --filter='tags:*' --sort-by=~createTime --format='value(package,tags)') ||
+    { echo "listing the registry's images failed (see the error above)" >&2; return 1; }
+  printf '%s\n' "$tags" | tr -d '\r' | awk -v used="$used" '++count[$1] > 5 && !index(used, $1 ":" $2) {print $1 ":" $2}'
+}
+old_images=$(list_old_images) && printf '%s\n' "${old_images:-nothing to delete}"
 ```
 
 Đọc danh sách trước khi làm tiếp: image đã xoá thì không lấy lại được, và `deploy.sh` từ chối deploy
 1 commit nếu có image nào của nó đã bị xoá.
 
-Chạy block tiếp theo trong cùng shell. Nó tắt immutable tags, vì khi đang bật thì không xoá được
-image còn tag, rồi xoá các image trong danh sách và bật lại immutable tags. Đừng merge hay deploy từ
-lúc chạy block liệt kê cho tới khi block này chạy xong; nếu đã lỡ làm vậy, hãy chạy lại block liệt
-kê trước:
+Chạy block tiếp theo trong cùng shell. Từ lúc chạy block đầu tiên cho tới khi block thứ 2 chạy xong,
+đừng merge, deploy hay chạy `backend-ci` trên `master`. 1 lần deploy có thể bắt đầu dùng 1 image nằm
+trong danh sách. 1 lần merge sẽ kích hoạt 1 lần chạy `backend-ci`, và 1 lần push của CI có thể
+chuyển 1 tag đã có sang image khác trong lúc block thứ 2 đang tắt immutable tags. Nếu trong lúc đó
+bạn đã lỡ làm 1 trong các việc này, hãy đợi tới khi không còn lần chạy `backend-ci` nào trên
+`master` đang xếp hàng hoặc đang chạy (tab Actions của repository GitHub có hiện các lần chạy này),
+rồi chạy lại block đầu tiên. Ngay trước khi chạy block thứ 2, hãy chắc chắn không có lần chạy nào
+đang xếp hàng hoặc đang chạy.
+
+Block thứ 2 liệt kê lại các image trước, và dừng lại nếu danh sách đã thay đổi so với lúc bạn đọc,
+vd sau khi `backend-ci` push image mới, hoặc sau 1 lần deploy. Sau đó nó tắt immutable tags, vì khi
+đang bật thì không xoá được image còn tag. Nó xoá các image trong danh sách, in ra số image đã xoá
+và số lần xoá bị lỗi, rồi bật lại immutable tags:
 
 ```bash
-[[ -n ${old_images:?nothing to delete, or the block above has not run in this shell} ]] &&
+[[ -n ${old_images:?nothing to delete, or the block above failed or has not run in this shell} ]] &&
+  relisted=$(list_old_images) &&
+  { [[ $relisted == "$old_images" ]] || { echo "the list has changed since the block above ran: run that block again and read the new list" >&2; false; }; } &&
+  deleted=0 && failed=0 &&
   gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --no-immutable-tags &&
-  for image in $old_images; do gcloud artifacts docker images delete "$image" --quiet; done
+  for image in $old_images; do if gcloud artifacts docker images delete "$image" --quiet; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi; done &&
+  echo "images deleted: $deleted, failed: $failed"
 gcloud artifacts repositories update cafe-images --location=us-central1 --project=cafe-microservices --immutable-tags
 gcloud artifacts repositories describe cafe-images --location=us-central1 --project=cafe-microservices --format='value(dockerConfig.immutableTags)'
 ```
 
-Lệnh cuối phải in ra `True`. Nếu không, chạy lại 2 lệnh cuối.
+Lệnh cuối phải in ra `True`. Nếu không, hoặc nếu bạn đã dừng block bằng Ctrl+C, hãy chạy lại 2 lệnh
+cuối: immutable tags có thể vẫn đang tắt. Nếu có lần xoá bị lỗi, hãy đọc lỗi của gcloud phía trên
+dòng in số lượng, rồi chạy lại cả 2 block.
 
-Block trên chỉ xoá tag và index (danh sách các manifest) của mỗi image. Phần còn lại của image vẫn
+Block thứ 2 chỉ xoá tag và index (danh sách các manifest) của mỗi image. Phần còn lại của image vẫn
 nằm trong registry dưới dạng các manifest, nên dung lượng chưa giảm ngay. Cleanup policy đã đặt ở
 phần "Thiết lập phía GCP" sẽ xoá các manifest đó trong khoảng 1 ngày nếu chúng đã quá 7 ngày tuổi,
 hoặc khoảng 1 ngày sau khi chúng đủ 7 ngày tuổi nếu chưa. Chỉ khi đó dung lượng mới giảm.
@@ -4079,7 +4128,7 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | GKE node allocatable reservation (1060 mCPU on shared-core E2) | EKS `kube-reserved` (node bootstrap defaults) | Cả 2 đều cắt 1 phần cố định của mỗi node cho thành phần hệ thống. GKE công bố 1 công thức CPU theo bậc dùng chung cho mọi loại máy (6% core đầu tiên, 1% core kế tiếp, 0,5% cho 2 core kế, 0,25% cho phần vượt quá 4 core) và ghi đè bằng mức cố định 1060 mCPU trên các máy E2 shared-core; AMI tối ưu của EKS áp dụng đúng công thức CPU theo bậc đó lúc bootstrap node, không có ngoại lệ nào cho máy shared-core. Chỉ riêng CPU là khớp — phần memory thì mỗi bên tính theo cách khác nhau. Xem phụ lục "các pod hệ thống GKE tự động thêm vào mỗi node". |
 | Spot VM | EC2 Spot Instance | Cùng cơ chế: dùng capacity dư thừa với giá rẻ hơn, có thể bị thu hồi với báo trước ngắn. |
 | Zone resource stock-out (`ZONE_RESOURCE_POOL_EXHAUSTED`) | EC2 insufficient capacity (`InsufficientInstanceCapacity`) | Zone tạm thời không còn capacity dư cho machine type được yêu cầu, nên việc tạo VM — ở đây là 1 lệnh resize node pool hoặc 1 lần autoscaler thêm node — fail với `ZONE_RESOURCE_POOL_EXHAUSTED` (hoặc `…_WITH_DETAILS`). Đây không phải lỗi quota (lỗi quota là `QUOTA_EXCEEDED`), nên cách xử lý là đợi rồi thử lại. EC2 trả về `InsufficientInstanceCapacity` trong cùng tình huống. |
-| Persistent Disk (`pd-standard`/`pd-balanced`/`pd-ssd`) | EBS (`gp2`/`gp3`/`io1`/`io2`/`st1`/`sc1`) | Các tier lưu trữ block gắn qua mạng; `pd-standard` ≈ `st1`/`sc1` (HDD), `pd-balanced` ≈ `gp3`, `pd-ssd` nằm khoảng giữa `gp3` và `io1`/`io2` (không có tương đương chính xác); `pd-extreme` (không dùng ở đây) là tương đương gần nhất của `io1`/`io2` provisioned-IOPS. Đĩa của 1 PV có policy `Retain` tồn tại lâu hơn PV và phải tự xoá bằng `gcloud compute disks delete`, giống 1 EBS volume với `aws ec2 delete-volume`. |
+| Persistent Disk (`pd-standard`/`pd-balanced`/`pd-ssd`) | EBS (`gp2`/`gp3`/`io1`/`io2`/`st1`/`sc1`) | Các tier lưu trữ block gắn qua mạng; `pd-standard` ≈ `st1`/`sc1` (HDD), `pd-balanced` ≈ `gp3`, `pd-ssd` nằm khoảng giữa `gp3` và `io1`/`io2` (không có tương đương chính xác); `pd-extreme` (không dùng ở đây) là tương đương gần nhất của `io1`/`io2` provisioned-IOPS. Đĩa của 1 PV có policy `Retain` tồn tại lâu hơn PV và phải tự xoá bằng `gcloud compute disks delete`, giống 1 EBS volume với `aws ec2 delete-volume`. Boot disk của 1 node (`--disk-type`/`--disk-size` trên 1 node pool) cũng là 1 Persistent Disk (hoặc 1 Hyperdisk, với các loại máy hỗ trợ nó), giống EBS root volume của 1 EC2 instance; 1 EKS managed node group đặt kích thước root volume bằng `diskSize`, còn loại volume thì chỉ đặt được qua 1 launch template. |
 | PD CSI driver (`pdcsi-node`) + built-in StorageClasses (`standard-rwo` default, `standard`) | EBS CSI driver (EKS add-on) + StorageClasses (legacy in-tree `gp2`, not default on new clusters since EKS 1.30; a `gp3` class — the EBS CSI add-on's optional default, or one you create) | Cấp PersistentVolume từ block storage (dòng Persistent Disk đã nói về các tier đĩa). `standard-rwo` (`pd-balanced`) dùng CSI trực tiếp và bind theo `WaitForFirstConsumer`; `standard` (`pd-standard`) tương ứng với class `gp2` cũ của EKS xét theo provisioner, không phải loại đĩa: cả 2 vẫn mang tên provisioner in-tree (`kubernetes.io/gce-pd`, `kubernetes.io/aws-ebs`), được CSI migration chuyển sang CSI driver. Khác với `gp2` (bind theo `WaitForFirstConsumer`), `standard` bind ngay (`Immediate`). Volume của Kafka và lần tập dượt restore dùng `standard`; mọi class có sẵn đều reclaim `Delete`. GKE cài sẵn driver; trên EKS đây là add-on cần cấu hình IAM riêng. |
 | Workload Identity Federation | IAM Roles for Service Accounts (IRSA) / EKS Pod Identity | Cả 2 đều cho phép 1 pod nhận danh tính IAM của cloud mà không cần static key. IRSA nối qua 1 OIDC provider đăng ký với cluster; EKS Pod Identity (mới hơn) đơn giản hoá cùng ý tưởng đó. Workload pool (`<project>.svc.id.goog`, dùng trong member `serviceAccount:<pool>[ns/ksa]`) là điểm neo tin cậy, giống IAM OIDC provider của IRSA; Pod Identity không có khái niệm tương ứng. GCP tự tạo pool, 1 lần cho mỗi project. |
 | Workload Identity Federation **for external identities** (GitHub Actions OIDC, Step 9) | IAM OIDC identity provider + `AssumeRoleWithWebIdentity` | Cùng cơ chế nền tảng với dòng phía trên, nhưng bên gọi là 1 lần chạy GitHub Actions xác thực qua token OIDC của chính nó, không phải 1 pod Kubernetes — không có thành phần nào theo pod/node, chỉ cần 1 workload identity pool + provider + 1 IAM binding. IAM OIDC identity provider của AWS đóng vai trò điểm neo tin cậy giống pool ở đây. |
@@ -4096,7 +4145,7 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | Google Cloud Storage (GCS) bucket | S3 bucket | Object storage — ở đây là nơi Barman Cloud Plugin của CNPG lưu WAL/backup của Postgres (plugin này cũng hỗ trợ S3 trực tiếp). Việc restore từ đó (`bootstrap.recovery` của CNPG, xem "Khôi phục Postgres từ backup") giống 1 lần restore point-in-time của RDS: cả 2 luôn dựng 1 instance mới từ backup chứ không ghi đè lên instance đang có. Việc chép 1 bucket sang bucket khác hoặc ra 1 thư mục local, hay chép ngược lại (`gcloud storage rsync -r`), tương ứng với `aws s3 sync`, lệnh này mặc định đã đệ quy; `gcloud storage ls` và `gcloud storage rm --recursive` tương ứng với `aws s3 ls` và `aws s3 rm --recursive`. |
 | Artifact Registry | Elastic Container Registry (ECR) | Registry lưu image container — chứa 6 image service mà CI pipeline ở Bước 9 build và push. |
 | Artifact Registry immutable tags (`--immutable-tags`) | ECR tag immutability (`imageTagMutability: IMMUTABLE`) | Cả 2 đều từ chối lần push làm 1 tag đã có trỏ sang image khác. Artifact Registry chặt hơn: khi bật, không xoá hay gỡ tag được khỏi 1 image còn tag (dù làm tay hay qua cleanup policy), còn ECR vẫn cho xoá image và cho lifecycle policy dọn chúng. |
-| Artifact Registry cleanup policy (`set-cleanup-policies`) | ECR lifecycle policy | Cả 2 đều tự xoá image theo trạng thái tag, tuổi hoặc số lượng. Policy của tài liệu này chỉ xoá các manifest không có tag, không còn index nào tham chiếu và đã quá 7 ngày tuổi; image còn tag thì xoá bằng tay (xem "Xoá image cũ"). |
+| Artifact Registry cleanup policy (`set-cleanup-policies`) | ECR lifecycle policy | Cả 2 đều tự xoá image theo trạng thái tag, tuổi hoặc số lượng. Policy của tài liệu này chỉ xoá các manifest không có tag, không còn index nào tham chiếu và đã quá 7 ngày tuổi; image còn tag thì xoá bằng tay (xem "Xoá image cũ"). 1 keep policy (`mostRecentVersions`, không dùng ở đây) giữ N version mới nhất của mỗi package khỏi bị các delete policy xoá; khi kết hợp với 1 delete policy, nó hoạt động giống 1 rule trong ECR lifecycle policy dọn các image vượt quá 1 số lượng nhất định (`countType: imageCountMoreThan`). |
 | Access scopes (node pool / VM: `cloud-platform`, `devstorage.read_only`) | — (no direct equivalent) | Các OAuth scope kiểu cũ, gắn theo từng VM, giới hạn những gì service account gắn với VM được làm, chồng lên trên các IAM role của nó; pull từ Artifact Registry cần `devstorage.read_only` hoặc `cloud-platform` (scope sau giao toàn quyền quyết định cho IAM). Giới hạn gần nhất bên AWS là 1 IAM permissions boundary, đặt trên role chứ không theo từng instance. |
 | Google Managed Prometheus (GMP) | Amazon Managed Service for Prometheus (AMP) | Dịch vụ thu thập metric tương thích Prometheus được quản lý, mặc định bật sẵn trên cluster GKE Standard mới. Các pod `gmp-operator` và `collector` (mỗi node 1 pod) của nó chạy trong `gmp-system`. |
 | Cloud Monitoring / Cloud Logging | Amazon CloudWatch (metrics / Logs) | Nơi lưu metric và log được quản lý mà `gke-metrics-agent`, `fluentbit-gke` và `event-exporter-gke` ghi vào. Trên EKS, việc đẩy metric node/pod và log container sang CloudWatch phải bật thêm (Container Insights / add-on CloudWatch Observability). |
@@ -4127,6 +4176,11 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 
 - Tự động hoá quy trình "Tạm dừng và bật lại cluster giữa các buổi làm việc" (1 workflow CD/teardown
   hoặc 1 job chạy theo lịch).
+- Tự động hoá quy trình "Xoá image cũ" (1 bước trong workflow CD hoặc 1 job chạy theo lịch). Cleanup
+  policy không phù hợp với việc này. Khi immutable tags đang bật, cleanup policy không xoá được
+  image còn tag. Kể cả khi tắt immutable tags, 1 delete policy cũng sẽ xoá luôn 1 image cũ hơn mà 1
+  ReplicaSet còn tham chiếu: 1 keep policy `mostRecentVersions` chỉ giữ lại N version mới nhất của
+  mỗi package.
 - Tự động kiểm tra backup: "Tập dượt restore" là 1 bước kiểm tra làm tay, thỉnh thoảng mới làm,
   không phải 1 job chạy theo lịch tự restore và so sánh.
 - Khôi phục Postgres trực tiếp từ đĩa có policy `Retain` mà 1 `Cluster` đã xoá để lại: CNPG dùng
