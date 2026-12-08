@@ -64,6 +64,8 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
   `docker compose build`, or build them and start the whole stack with
   `docker compose up -d --build --wait`, which no PR check does). It also reads a new image's
   digest when a pin is bumped (`docker buildx imagetools inspect`, see "Pinned images").
+  `docker compose build` and `up` fail without a `.env`: copy it from `.env.example`, as
+  `README.md`'s "Running locally" shows.
 - `gke-gcloud-auth-plugin` on your `PATH` (check with `gke-gcloud-auth-plugin --version`).
   `kubectl`, `helm` and `cmctl` all need it to talk to a GKE cluster. Install it with
   `gcloud components install gke-gcloud-auth-plugin` (standalone SDK / Windows installer) or, with
@@ -2134,6 +2136,8 @@ mục "Yêu cầu môi trường").
   build chúng rồi khởi động toàn bộ stack bằng `docker compose up -d --build --wait`, việc mà
   không kiểm tra nào của PR làm). Nó cũng được dùng để lấy digest của image mới khi nâng 1 image
   đã pin (`docker buildx imagetools inspect`, xem "Các image được pin").
+  `docker compose build` và `up` sẽ lỗi nếu không có `.env`: hãy copy nó từ `.env.example`, như mục
+  "Chạy ở local" của `README.md` hướng dẫn.
 - `gke-gcloud-auth-plugin` nằm trong `PATH` (kiểm tra bằng `gke-gcloud-auth-plugin --version`).
   `kubectl`, `helm` và `cmctl` đều cần nó để nói chuyện với cluster GKE. Cài bằng
   `gcloud components install gke-gcloud-auth-plugin` (SDK độc lập / bộ cài Windows) hoặc, nếu
