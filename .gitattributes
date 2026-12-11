@@ -1,7 +1,8 @@
 # Shell scripts: Git writes them with LF on checkout, whatever core.autocrlf says. A Windows
 # checkout's copies also run or get read under Linux: Docker mounts the Postgres init script into
 # its container, Helm inlines the chart's wait-for-db.sh into the pod, and the runbook's
-# shellcheck command lints the scripts in scripts/ and the charts' files/ in a container.
+# shellcheck command lints the scripts in scripts/, the charts' files/ and docker/'s
+# subdirectories in a container.
 # Under Linux each line of a CRLF copy ends in a stray CR. A shebang line (`#!/bin/bash\r`)
 # then names an interpreter that doesn't exist, so the kernel can't run the script (bash reports
 # "cannot execute: required file not found"). A shell that runs the script's text keeps each CR
