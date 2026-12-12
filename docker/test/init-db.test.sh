@@ -218,7 +218,9 @@ show_log() {
 }
 
 show_got() {
-  sed 's/^/    got: /' <<< "$1" >&2
+  local lines
+  mapfile -t lines <<< "$1"
+  printf '    got: %s\n' "${lines[@]}" >&2
 }
 
 prefix=init-db-test-$$
