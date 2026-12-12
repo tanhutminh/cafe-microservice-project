@@ -64,6 +64,7 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
   `docker compose build`, or build them and start the whole stack with
   `docker compose up -d --build --wait`, which no PR check does). It also reads a new image's
   digest when a pin is bumped (`docker buildx imagetools inspect`, see "Pinned images").
+  `docker/test/init-db.test.sh` needs it too, for its throwaway Postgres containers.
   `docker compose build` and `up` fail without a `.env`: copy it from `.env.example`, as
   `README.md`'s "Running locally" shows.
 - `gke-gcloud-auth-plugin` on your `PATH` (check with `gke-gcloud-auth-plugin --version`).
@@ -263,7 +264,7 @@ boot disk is `pd-standard`, which costs less than half as much: $0.04 (~1,050₫
 (~2,625₫) per GB a month. A boot disk holds the node's OS, container images and logs, as well as the
 containers' writable layers and the pods' `emptyDir` volumes. Postgres's and Kafka's data live on
 their own 5 GB `pd-standard` disks, so the boot disk's type doesn't affect them. Postgres's disk
-comes from the project's `cafe-postgres-retain` StorageClass (Step 6), and Kafka's from GKE's
+comes from the `cafe-postgres-retain` StorageClass that Step 6 applies, and Kafka's from GKE's
 built-in `standard` one.
 
 ---
@@ -982,8 +983,9 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   separate outputs, so the other jobs can skip when they're not relevant (this is the one place in
   the workflow that lists the paths; the bullets below refer to the outputs by name):
   - `backend` — `backend/**`;
-  - `scripts` — `scripts/**` or the root `.gitignore`, whose patterns `deploy.sh`'s repo-state
-    check and `deploy.test.sh`'s cases rely on;
+  - `scripts` — `scripts/**`, `docker/**` (the Postgres init script and its test suite) or the root
+    `.gitignore`, whose patterns `deploy.sh`'s repo-state check and `deploy.test.sh`'s cases rely
+    on;
   - `charts` — `charts/**`;
   - `k8s` — `k8s/**`;
   - `dependabot` — `.github/dependabot.yml`;
@@ -1010,17 +1012,19 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   `deploy.test.sh` checks `deploy.sh` against files under `charts/` and `k8s/data-layer/`, and
   `charts` also because this job lints and tests the chart's own `wait-for-db` initContainer
   script. `dependabot` counts because this job validates `.github/dependabot.yml` against its
-  schema. `pins` counts because `check-consistency.sh` reads every file `pins` lists. The job runs
+  schema. `pins` counts because `check-consistency.sh` reads every file `pins` lists, and `init-db.test.sh`
+  reads `docker-compose.yml`'s Postgres image and healthcheck. The job runs
   two independent groups of checks; each runs even when the other failed, so one failure never
   hides the other's result:
-  - the script checks: `shellcheck` over every script in `scripts/` and in the charts' `files/`,
-    then `scripts/check-consistency.sh` and the Dependabot config check, then the four test suites,
-    `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
-    `charts/cafe-service/files/wait-for-db.test.sh` and `scripts/deploy.test.sh`. shellcheck runs
+  - the script checks: `shellcheck` over every script in `scripts/`, in the charts' `files/` and in
+    `docker/`'s subdirectories, then `scripts/check-consistency.sh` and the Dependabot config check,
+    then the five test suites, `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
+    `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` and
+    `docker/test/init-db.test.sh`. shellcheck runs
     from an image pinned by digest; the same command lints locally:
 
     ```bash
-    docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh
+    docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh docker/*/*.sh
     ```
 
     On Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`.
@@ -1083,6 +1087,23 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
     window (read from `wait-for-db.sh`, which the template must inline exactly once) plus the
     startup probe plus 2 minutes; or if `deploy.sh`'s Helm timeout doesn't exceed the largest
     deadline in effect (counting the gateway's 600s default) by at least 2 minutes.
+
+    `init-db.test.sh` tests `docker/postgres-init/init-db.sh`. Unlike the other suites, it needs
+    Docker. It first runs the script with a fake `psql`. With every variable set, `psql` must run
+    once per service, with its database and role as psql variables and the password in its
+    environment rather than its arguments. With any one variable unset or empty, the script must
+    exit naming it, before running `psql`. Then it
+    creates throwaway containers of `docker-compose.yml`'s Postgres image, with the data directory
+    on tmpfs and no published ports, copies the script into each and starts them. With usernames and passwords that need
+    quoting (letter case, a hyphen, a space, a reserved word, quotes, `$`, a backtick, a
+    backslash), the script must run to the end and the compose healthcheck query must pass. Each
+    database must be owned by its role, and each role must then log in to its own database over
+    TCP to the container's address rather than localhost, which the image's `pg_hba.conf` trusts, so Postgres checks the password. One
+    role must also create a table in its database, as Flyway migrations do. A wrong password, the lower-cased name of a mixed-case role, and a
+    connection to another service's database must be refused. A username used by two services, or
+    one equal to `DB_USERNAME`, must make the script fail with `already exists`. No service password may
+    appear in any container's log. The suite also fails unless Git records `init-db.sh` as
+    executable (mode 100755), so the image runs it rather than sourcing it.
   - the Maven checks, when the `backend` or `workflow` output is true, on every push to
     `master` on which `test` runs, or on `workflow_dispatch`, each needing the previous one to
     pass: `spotless:check` (format, meaningful only on a `pull_request` run — see the Spotless
@@ -1096,7 +1117,7 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   two-minute Maven run, while `test` stays a single required check either way. On `master` the Maven
   checks run whenever `test` does, because that is where `build-and-push` runs: every image it
   pushes comes from a run that tested the backend tree it was built from, even when the push itself
-  only touched scripts, chart files, manifests under `k8s/`, the root `.gitignore`,
+  only touched scripts under `scripts/` or `docker/`, chart files, manifests under `k8s/`, the root `.gitignore`,
   `.github/dependabot.yml` or a file outside `backend/` that `pins` lists. A push that only edits
   `README.md` or this runbook therefore costs that Maven run too. So does a `.gitignore` edit made
   for another part of the repo, e.g. the frontend, since that file holds ignore patterns for the
@@ -2028,7 +2049,7 @@ the Notes column for where the mapping breaks down.
 | Node autoscaling (`--enable-autoscaling`, min 0) | Cluster Autoscaler / Karpenter | Adds or removes nodes based on pending pods. GKE's autoscaler is built in and configured per node pool; on EKS you typically install Cluster Autoscaler or Karpenter yourself. `--no-enable-autoscaling` turns it off per pool (needed before resizing that pool by hand). |
 | Node pool resize (`gcloud container clusters resize --node-pool --num-nodes`) | Managed node group desired size (`eksctl scale nodegroup` / `aws eks update-nodegroup-config --scaling-config`) | Sets a node pool's node count by hand, down to 0 to pause between sessions (see "Pausing and resuming the cluster between sessions"). GKE's guidance is not to mix it with the cluster autoscaler on the same pool, so autoscaling is turned off first. EKS managed node groups can also be scaled to 0; there too, a running Cluster Autoscaler would fight a manual size. |
 | Compute Engine (GKE nodes are Compute Engine VMs) | Amazon EC2 | GCP's VM service. Every GKE Standard node is a Compute Engine VM, so the node-level rows below (machine type, Spot VM, the default service account, the metadata server — covered in the `--workload-metadata` row — and access scopes) are Compute Engine concepts, as their EKS counterparts are EC2 ones. Its API (`compute.googleapis.com`) is enabled alongside GKE's (see Prerequisites). |
-| Compute Engine machine type (`e2-medium`) | AWS EC2 instance type (e.g. `t3.medium`) | Different per-cloud naming/sizing scheme; `t3.medium` matches `e2-medium`'s shape closely — both 2 vCPU/4GB, both burstable/cost-optimized. |
+| Compute Engine machine type (`e2-medium`) | AWS EC2 instance type (e.g. `t3.medium`) | Different per-cloud naming/sizing scheme; `t3.medium` matches `e2-medium`'s shape closely — both 2 vCPU/4 GB, both burstable/cost-optimized. |
 | GKE node allocatable reservation (1060 mCPU on shared-core E2) | EKS `kube-reserved` (node bootstrap defaults) | Both carve a fixed slice off each node for system components. GKE publishes one tiered CPU formula for all machine types (6% of the first core, 1% of the next core, 0.5% of the next 2 cores, 0.25% of anything above 4 cores) and overrides it with a flat 1060 mCPU on shared-core E2 types; EKS's optimized AMI applies that same tiered CPU formula at node bootstrap, with no shared-core exception. Only CPU lines up — each side computes its memory reservation differently. See "GKE system pods added automatically per node". |
 | Spot VM | EC2 Spot Instance | Same mechanism: spare capacity at a discount, reclaimable with short notice. |
 | Zone resource stock-out (`ZONE_RESOURCE_POOL_EXHAUSTED`) | EC2 insufficient capacity (`InsufficientInstanceCapacity`) | The zone temporarily has no spare capacity for the requested machine type, so creating a VM — here, a node pool resize or an autoscaler scale-up — fails with `ZONE_RESOURCE_POOL_EXHAUSTED` (or `…_WITH_DETAILS`). It isn't a quota error (those read `QUOTA_EXCEEDED`), so waiting and retrying is the fix. EC2 returns `InsufficientInstanceCapacity` in the same situation. |
