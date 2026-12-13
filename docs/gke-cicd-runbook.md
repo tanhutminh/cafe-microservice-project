@@ -64,6 +64,7 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
   `docker compose build`, or build them and start the whole stack with
   `docker compose up -d --build --wait`, which no PR check does). It also reads a new image's
   digest when a pin is bumped (`docker buildx imagetools inspect`, see "Pinned images").
+  `docker/test/init-db.test.sh` needs it too, for its throwaway Postgres containers.
   `docker compose build` and `up` fail without a `.env`: copy it from `.env.example`, as
   `README.md`'s "Running locally" shows.
 - `gke-gcloud-auth-plugin` on your `PATH` (check with `gke-gcloud-auth-plugin --version`).
@@ -263,7 +264,7 @@ boot disk is `pd-standard`, which costs less than half as much: $0.04 (~1,050₫
 (~2,625₫) per GB a month. A boot disk holds the node's OS, container images and logs, as well as the
 containers' writable layers and the pods' `emptyDir` volumes. Postgres's and Kafka's data live on
 their own 5 GB `pd-standard` disks, so the boot disk's type doesn't affect them. Postgres's disk
-comes from the project's `cafe-postgres-retain` StorageClass (Step 6), and Kafka's from GKE's
+comes from the `cafe-postgres-retain` StorageClass that Step 6 applies, and Kafka's from GKE's
 built-in `standard` one.
 
 ---
@@ -982,8 +983,9 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   separate outputs, so the other jobs can skip when they're not relevant (this is the one place in
   the workflow that lists the paths; the bullets below refer to the outputs by name):
   - `backend` — `backend/**`;
-  - `scripts` — `scripts/**` or the root `.gitignore`, whose patterns `deploy.sh`'s repo-state
-    check and `deploy.test.sh`'s cases rely on;
+  - `scripts` — `scripts/**`, `docker/**` (the Postgres init script and its test suite) or the root
+    `.gitignore`, whose patterns `deploy.sh`'s repo-state check and `deploy.test.sh`'s cases rely
+    on;
   - `charts` — `charts/**`;
   - `k8s` — `k8s/**`;
   - `dependabot` — `.github/dependabot.yml`;
@@ -1010,17 +1012,19 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   `deploy.test.sh` checks `deploy.sh` against files under `charts/` and `k8s/data-layer/`, and
   `charts` also because this job lints and tests the chart's own `wait-for-db` initContainer
   script. `dependabot` counts because this job validates `.github/dependabot.yml` against its
-  schema. `pins` counts because `check-consistency.sh` reads every file `pins` lists. The job runs
-  two independent groups of checks; each runs even when the other failed, so one failure never
-  hides the other's result:
-  - the script checks: `shellcheck` over every script in `scripts/` and in the charts' `files/`,
-    then `scripts/check-consistency.sh` and the Dependabot config check, then the four test suites,
-    `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
-    `charts/cafe-service/files/wait-for-db.test.sh` and `scripts/deploy.test.sh`. shellcheck runs
-    from an image pinned by digest; the same command lints locally:
+  schema. `pins` counts because `check-consistency.sh` reads every file `pins` lists. It also counts
+  because `init-db.test.sh` reads the Postgres image and healthcheck from `docker-compose.yml`, one
+  of those files. The job runs two independent groups of checks; each runs even when the other
+  failed, so one failure never hides the other's result:
+  - the script checks: `shellcheck` over every script in `scripts/`, in the charts' `files/` and in
+    `docker/`'s subdirectories, then `scripts/check-consistency.sh` and the Dependabot config check,
+    then the five test suites, `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
+    `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` and
+    `docker/test/init-db.test.sh`. shellcheck runs from an image pinned by digest; the same command
+    lints locally:
 
     ```bash
-    docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh
+    docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh docker/*/*.sh
     ```
 
     On Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`.
@@ -1083,6 +1087,33 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
     window (read from `wait-for-db.sh`, which the template must inline exactly once) plus the
     startup probe plus 2 minutes; or if `deploy.sh`'s Helm timeout doesn't exceed the largest
     deadline in effect (counting the gateway's 600s default) by at least 2 minutes.
+
+    `init-db.test.sh` tests `docker/postgres-init/init-db.sh`. Unlike the other suites, it needs
+    Docker. It first runs the script with a fake `psql`. With every `*_SERVICE_DB_USERNAME` and
+    `*_SERVICE_DB_PASSWORD` set, `psql` must run once per service, with its database and role as
+    psql variables. Each password must reach `psql` through its environment, not its arguments. With
+    any one of these variables unset or empty, the script must exit with an error naming it, before
+    running `psql`.
+
+    The suite then creates throwaway containers of `docker-compose.yml`'s Postgres image, with the
+    data directory on tmpfs and no published ports. It copies the script into each and starts them.
+    With usernames and passwords that need quoting (letter case, a hyphen, a space, a reserved word,
+    quotes, `$`, a backtick, a backslash), the script must run to the end and the compose
+    healthcheck query must pass.
+
+    Each role must log in to its own database with its name and password exactly as written. The
+    suite's role logins go over TCP to the container's own IP address, where Postgres checks the
+    password. The image's `pg_hba.conf` trusts the Unix socket and localhost, so a login over those
+    would pass with any password. Each database must be owned by its role. One role must also create
+    a table in its database, as Flyway migrations do. A wrong password, the lower-cased name of a
+    mixed-case role and a connection to another service's database must be refused. For the
+    lower-cased name, Postgres must also log that the role does not exist.
+
+    A username used by two services, or one equal to `DB_USERNAME`, must make the script fail with
+    `already exists`. No service password may appear in any container's log. The suite also fails
+    unless Git records `init-db.sh` as executable (mode 100755). With that mode, the image's
+    entrypoint runs the script as a program of its own. Without it, the entrypoint sources the
+    script instead: it runs the script's commands in its own shell.
   - the Maven checks, when the `backend` or `workflow` output is true, on every push to
     `master` on which `test` runs, or on `workflow_dispatch`, each needing the previous one to
     pass: `spotless:check` (format, meaningful only on a `pull_request` run — see the Spotless
@@ -1096,11 +1127,11 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   two-minute Maven run, while `test` stays a single required check either way. On `master` the Maven
   checks run whenever `test` does, because that is where `build-and-push` runs: every image it
   pushes comes from a run that tested the backend tree it was built from, even when the push itself
-  only touched scripts, chart files, manifests under `k8s/`, the root `.gitignore`,
-  `.github/dependabot.yml` or a file outside `backend/` that `pins` lists. A push that only edits
-  `README.md` or this runbook therefore costs that Maven run too. So does a `.gitignore` edit made
-  for another part of the repo, e.g. the frontend, since that file holds ignore patterns for the
-  whole repo. `build-and-push` then finds every image already present.
+  only touched scripts under `scripts/` or `docker/`, chart files, manifests under `k8s/`, the root
+  `.gitignore`, `.github/dependabot.yml` or a file outside `backend/` that `pins` lists. A push that
+  only edits `README.md` or this runbook therefore costs that Maven run too. So does a `.gitignore`
+  edit made for another part of the repo, e.g. the frontend, since that file holds ignore patterns
+  for the whole repo. `build-and-push` then finds every image already present.
 - **`validate-manifests`** — guards against a CNPG/Strimzi/Barman resource or a StorageClass ever
   being added under `charts/*/templates/` (that data layer stays outside any Helm release, see
   "Architecture at a glance"), then `helm dependency build --skip-refresh` (`build` rather than
@@ -2028,7 +2059,7 @@ the Notes column for where the mapping breaks down.
 | Node autoscaling (`--enable-autoscaling`, min 0) | Cluster Autoscaler / Karpenter | Adds or removes nodes based on pending pods. GKE's autoscaler is built in and configured per node pool; on EKS you typically install Cluster Autoscaler or Karpenter yourself. `--no-enable-autoscaling` turns it off per pool (needed before resizing that pool by hand). |
 | Node pool resize (`gcloud container clusters resize --node-pool --num-nodes`) | Managed node group desired size (`eksctl scale nodegroup` / `aws eks update-nodegroup-config --scaling-config`) | Sets a node pool's node count by hand, down to 0 to pause between sessions (see "Pausing and resuming the cluster between sessions"). GKE's guidance is not to mix it with the cluster autoscaler on the same pool, so autoscaling is turned off first. EKS managed node groups can also be scaled to 0; there too, a running Cluster Autoscaler would fight a manual size. |
 | Compute Engine (GKE nodes are Compute Engine VMs) | Amazon EC2 | GCP's VM service. Every GKE Standard node is a Compute Engine VM, so the node-level rows below (machine type, Spot VM, the default service account, the metadata server — covered in the `--workload-metadata` row — and access scopes) are Compute Engine concepts, as their EKS counterparts are EC2 ones. Its API (`compute.googleapis.com`) is enabled alongside GKE's (see Prerequisites). |
-| Compute Engine machine type (`e2-medium`) | AWS EC2 instance type (e.g. `t3.medium`) | Different per-cloud naming/sizing scheme; `t3.medium` matches `e2-medium`'s shape closely — both 2 vCPU/4GB, both burstable/cost-optimized. |
+| Compute Engine machine type (`e2-medium`) | AWS EC2 instance type (e.g. `t3.medium`) | Different per-cloud naming/sizing scheme; `t3.medium` matches `e2-medium`'s shape closely — both 2 vCPU/4 GB, both burstable/cost-optimized. |
 | GKE node allocatable reservation (1060 mCPU on shared-core E2) | EKS `kube-reserved` (node bootstrap defaults) | Both carve a fixed slice off each node for system components. GKE publishes one tiered CPU formula for all machine types (6% of the first core, 1% of the next core, 0.5% of the next 2 cores, 0.25% of anything above 4 cores) and overrides it with a flat 1060 mCPU on shared-core E2 types; EKS's optimized AMI applies that same tiered CPU formula at node bootstrap, with no shared-core exception. Only CPU lines up — each side computes its memory reservation differently. See "GKE system pods added automatically per node". |
 | Spot VM | EC2 Spot Instance | Same mechanism: spare capacity at a discount, reclaimable with short notice. |
 | Zone resource stock-out (`ZONE_RESOURCE_POOL_EXHAUSTED`) | EC2 insufficient capacity (`InsufficientInstanceCapacity`) | The zone temporarily has no spare capacity for the requested machine type, so creating a VM — here, a node pool resize or an autoscaler scale-up — fails with `ZONE_RESOURCE_POOL_EXHAUSTED` (or `…_WITH_DETAILS`). It isn't a quota error (those read `QUOTA_EXCEEDED`), so waiting and retrying is the fix. EC2 returns `InsufficientInstanceCapacity` in the same situation. |
@@ -2162,6 +2193,7 @@ mục "Yêu cầu môi trường").
   build chúng rồi khởi động toàn bộ stack bằng `docker compose up -d --build --wait`, việc mà
   không kiểm tra nào của PR làm). Nó cũng được dùng để lấy digest của image mới khi nâng 1 image
   đã pin (`docker buildx imagetools inspect`, xem "Các image được pin").
+  `docker/test/init-db.test.sh` cũng cần `docker` để tạo các container Postgres tạm.
   `docker compose build` và `up` sẽ lỗi nếu không có `.env`: hãy copy nó từ `.env.example`, như mục
   "Chạy ở local" của `README.md` hướng dẫn.
 - `gke-gcloud-auth-plugin` nằm trong `PATH` (kiểm tra bằng `gke-gcloud-auth-plugin --version`).
@@ -2360,7 +2392,7 @@ gcloud container node-pools delete default-pool --cluster=cafe-cluster --zone=us
 thay vì $0.10 (~2.625₫) cho mỗi GB mỗi tháng. 1 boot disk chứa OS, các container image và log của
 node, cùng với các writable layer của container và các volume `emptyDir` của pod. Dữ liệu của
 Postgres và Kafka nằm trên các đĩa `pd-standard` 5 GB riêng, nên loại boot disk không ảnh hưởng tới
-chúng. Đĩa của Postgres được tạo từ StorageClass `cafe-postgres-retain` của project (Bước 6), còn
+chúng. Đĩa của Postgres được tạo từ StorageClass `cafe-postgres-retain` mà Bước 6 apply, còn
 đĩa của Kafka được tạo từ class `standard` dựng sẵn của GKE.
 
 ---
@@ -3086,8 +3118,9 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   riêng biệt, để các job còn lại có thể bỏ qua khi không liên quan (đây là nơi duy nhất trong
   workflow liệt kê các path; các mục bên dưới chỉ gọi output theo tên):
   - `backend` — `backend/**`;
-  - `scripts` — `scripts/**` hoặc `.gitignore` ở gốc repo, vì cơ chế kiểm tra trạng thái repo của
-    `deploy.sh` và các case của `deploy.test.sh` dựa vào các pattern trong đó;
+  - `scripts` — `scripts/**`, `docker/**` (script khởi tạo Postgres và bộ test của nó) hoặc
+    `.gitignore` ở gốc repo, vì cơ chế kiểm tra trạng thái repo của `deploy.sh` và các case của
+    `deploy.test.sh` dựa vào các pattern trong đó;
   - `charts` — `charts/**`;
   - `k8s` — `k8s/**`;
   - `dependabot` — `.github/dependabot.yml`;
@@ -3113,16 +3146,18 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   chiếu `deploy.sh` với các file trong `charts/` và `k8s/data-layer/`, và có `charts` còn vì job
   này lint và test script initContainer `wait-for-db` của chính chart. Có `dependabot` vì job này
   kiểm tra `.github/dependabot.yml` theo schema của nó. Có `pins` vì `check-consistency.sh` đọc mọi
-  file mà `pins` liệt kê. Job chạy 2 nhóm kiểm tra độc lập; mỗi nhóm vẫn chạy khi nhóm kia fail,
-  nên 1 lỗi không bao giờ che mất kết quả của nhóm còn lại:
-  - các kiểm tra script: `shellcheck` trên mọi script trong `scripts/` và trong `files/` của các
-    chart, rồi `scripts/check-consistency.sh` và bước kiểm tra config Dependabot, rồi 4 bộ test
-    `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
-    `charts/cafe-service/files/wait-for-db.test.sh` và `scripts/deploy.test.sh`. shellcheck chạy
-    từ 1 image được pin theo digest; cùng lệnh đó dùng để lint ở local:
+  file mà `pins` liệt kê. Có `pins` còn vì `init-db.test.sh` đọc image Postgres và healthcheck từ
+  `docker-compose.yml`, 1 trong các file đó. Job chạy 2 nhóm kiểm tra độc lập; mỗi nhóm vẫn chạy khi
+  nhóm kia fail, nên 1 lỗi không bao giờ che mất kết quả của nhóm còn lại:
+  - các kiểm tra script: `shellcheck` trên mọi script trong `scripts/`, trong `files/` của các
+    chart và trong các thư mục con của `docker/`, rồi `scripts/check-consistency.sh` và bước kiểm
+    tra config Dependabot, rồi 5 bộ test `scripts/check-consistency.test.sh`,
+    `scripts/image-tag.test.sh`, `charts/cafe-service/files/wait-for-db.test.sh`,
+    `scripts/deploy.test.sh` và `docker/test/init-db.test.sh`. shellcheck chạy từ 1 image được pin
+    theo digest; cùng lệnh đó dùng để lint ở local:
 
     ```bash
-    docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh
+    docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh docker/*/*.sh
     ```
 
     Trên Git Bash, thêm `MSYS_NO_PATHCONV=1` ở đầu lệnh.
@@ -3185,6 +3220,35 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
     `wait-for-db.sh`, file mà template phải nhúng đúng 1 lần) cộng startup probe cộng 2 phút; hoặc
     nếu timeout Helm của `deploy.sh` không lớn hơn deadline lớn nhất đang có hiệu lực (tính cả mặc
     định 600s của gateway) ít nhất 2 phút.
+
+    `init-db.test.sh` kiểm thử `docker/postgres-init/init-db.sh`. Khác với các bộ test còn lại, nó
+    cần Docker. Đầu tiên nó chạy script với 1 `psql` giả. Khi mọi `*_SERVICE_DB_USERNAME` và
+    `*_SERVICE_DB_PASSWORD` đều được đặt, `psql` phải chạy đúng 1 lần cho mỗi service, với database
+    và role của service đó được truyền dưới dạng psql variable. Mỗi password phải được truyền cho
+    `psql` qua biến môi trường, không qua tham số dòng lệnh. Khi bất kỳ biến nào trong số các biến
+    kể trên chưa được đặt hoặc rỗng, script phải thoát với 1 lỗi nêu tên biến đó, trước khi chạy
+    `psql`.
+
+    Sau đó bộ test tạo các container tạm từ image Postgres của `docker-compose.yml`, với thư mục
+    data nằm trên tmpfs và không publish port nào. Nó copy script vào từng container rồi khởi động
+    chúng. Với các username và password cần quote (chữ hoa chữ thường, dấu gạch ngang, dấu cách, 1
+    từ khoá dành riêng, dấu nháy, `$`, dấu backtick, dấu backslash), script phải chạy tới cuối và
+    query healthcheck của compose phải pass.
+
+    Mỗi role phải đăng nhập được vào database của chính nó bằng đúng tên và password như đã ghi. Bộ
+    test đăng nhập bằng các role qua TCP tới chính địa chỉ IP của container, nơi Postgres kiểm tra
+    password. `pg_hba.conf` của image đặt Unix socket và localhost ở chế độ `trust`, nên đăng nhập
+    qua 2 đường đó sẽ pass với bất kỳ password nào. Mỗi database phải thuộc sở hữu của role tương
+    ứng. 1 role còn phải tạo được 1 bảng trong database của nó, như các migration Flyway làm. 1
+    password sai, tên viết thường của 1 role có cả chữ hoa lẫn chữ thường và 1 kết nối tới database
+    của service khác đều phải bị từ chối. Với tên viết thường, Postgres còn phải ghi vào log rằng
+    role đó không tồn tại.
+
+    1 username dùng chung cho cả 2 service, hoặc username trùng với `DB_USERNAME`, phải làm script
+    fail với `already exists`. Log của container không được chứa password của service. Bộ test cũng
+    fail nếu Git không ghi nhận `init-db.sh` là file thực thi (mode 100755). Với mode này,
+    entrypoint của image chạy script như 1 chương trình riêng. Nếu thiếu mode này, entrypoint sẽ
+    source script, tức là chạy các lệnh của script ngay trong shell của chính entrypoint.
   - các kiểm tra Maven, khi output `backend` hoặc `workflow` là true, ở mọi lần push lên
     `master` mà `test` có chạy, hoặc khi `workflow_dispatch`, bước sau chỉ chạy khi bước trước
     pass: `spotless:check` (kiểm tra format, chỉ có ý nghĩa thật trên 1 lần chạy `pull_request` —
@@ -3197,11 +3261,11 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   2 phút, trong khi `test` vẫn là 1 required check duy nhất. Trên `master` các kiểm tra Maven chạy
   mỗi khi `test` chạy, vì đó là nơi `build-and-push` chạy: mọi image nó push đều đến từ 1 lần chạy
   đã test đúng cây backend mà image đó được build ra, kể cả khi bản thân lần push chỉ đụng tới
-  script, file chart, manifest trong `k8s/`, `.gitignore` ở gốc repo, `.github/dependabot.yml` hay
-  1 file nằm ngoài `backend/` mà `pins` liệt kê. Vì vậy 1 lần push chỉ sửa `README.md` hoặc
-  runbook này cũng tốn lần chạy Maven đó. 1 thay đổi trong `.gitignore` dành cho phần khác của
-  repo, ví dụ frontend, cũng vậy, vì file này chứa pattern ignore cho toàn bộ repo.
-  `build-and-push` sau đó thấy mọi image đã có sẵn.
+  script trong `scripts/` hoặc `docker/`, file chart, manifest trong `k8s/`, `.gitignore` ở gốc
+  repo, `.github/dependabot.yml` hay 1 file nằm ngoài `backend/` mà `pins` liệt kê. Vì vậy 1 lần
+  push chỉ sửa `README.md` hoặc runbook này cũng tốn lần chạy Maven đó. 1 thay đổi trong
+  `.gitignore` dành cho phần khác của repo, ví dụ frontend, cũng vậy, vì file này chứa pattern
+  ignore cho toàn bộ repo. `build-and-push` sau đó thấy mọi image đã có sẵn.
 - **`validate-manifests`** — chặn việc 1 resource CNPG/Strimzi/Barman hoặc 1 StorageClass bị thêm
   nhầm vào `charts/*/templates/` (tầng data layer đó nằm ngoài mọi Helm release, xem "Kiến trúc tổng
   quan"), sau đó `helm dependency build --skip-refresh` (dùng `build` thay vì `update`, để 1
@@ -4124,7 +4188,7 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | Node autoscaling (`--enable-autoscaling`, min 0) | Cluster Autoscaler / Karpenter | Thêm hoặc bớt node theo số pod đang chờ. Autoscaler của GKE có sẵn và cấu hình theo từng node pool; trên EKS bạn thường phải tự cài Cluster Autoscaler hoặc Karpenter. `--no-enable-autoscaling` tắt nó cho từng pool (cần làm trước khi resize pool đó bằng tay). |
 | Node pool resize (`gcloud container clusters resize --node-pool --num-nodes`) | Managed node group desired size (`eksctl scale nodegroup` / `aws eks update-nodegroup-config --scaling-config`) | Đặt số node của 1 node pool bằng tay, có thể về 0 để tạm dừng giữa các buổi làm việc (xem "Tạm dừng và bật lại cluster giữa các buổi làm việc"). GKE khuyến nghị không dùng nó cùng lúc với cluster autoscaler trên cùng 1 pool, nên phải tắt autoscaling trước. Managed node group của EKS cũng scale được về 0; ở đó Cluster Autoscaler đang chạy cũng sẽ giành lại số node đặt bằng tay. |
 | Compute Engine (GKE nodes are Compute Engine VMs) | Amazon EC2 | Dịch vụ VM của GCP. Mọi node GKE Standard đều là 1 VM Compute Engine, nên các dòng cấp node bên dưới (machine type, Spot VM, service account mặc định, metadata server — xem dòng `--workload-metadata` — và access scopes) là khái niệm của Compute Engine, cũng như các khái niệm tương ứng bên EKS thuộc về EC2. API của nó (`compute.googleapis.com`) được bật cùng với API của GKE (xem mục "Yêu cầu môi trường"). |
-| Compute Engine machine type (`e2-medium`) | AWS EC2 instance type (e.g. `t3.medium`) | Cách đặt tên/phân loại kích thước khác nhau giữa 2 cloud; `t3.medium` khớp khá sát hình dạng của `e2-medium` — cả 2 đều 2 vCPU/4GB, đều thuộc nhóm burstable/tối ưu chi phí. |
+| Compute Engine machine type (`e2-medium`) | AWS EC2 instance type (e.g. `t3.medium`) | Cách đặt tên/phân loại kích thước khác nhau giữa 2 cloud; `t3.medium` khớp khá sát hình dạng của `e2-medium` — cả 2 đều 2 vCPU/4 GB, đều thuộc nhóm burstable/tối ưu chi phí. |
 | GKE node allocatable reservation (1060 mCPU on shared-core E2) | EKS `kube-reserved` (node bootstrap defaults) | Cả 2 đều cắt 1 phần cố định của mỗi node cho thành phần hệ thống. GKE công bố 1 công thức CPU theo bậc dùng chung cho mọi loại máy (6% core đầu tiên, 1% core kế tiếp, 0,5% cho 2 core kế, 0,25% cho phần vượt quá 4 core) và ghi đè bằng mức cố định 1060 mCPU trên các máy E2 shared-core; AMI tối ưu của EKS áp dụng đúng công thức CPU theo bậc đó lúc bootstrap node, không có ngoại lệ nào cho máy shared-core. Chỉ riêng CPU là khớp — phần memory thì mỗi bên tính theo cách khác nhau. Xem phụ lục "các pod hệ thống GKE tự động thêm vào mỗi node". |
 | Spot VM | EC2 Spot Instance | Cùng cơ chế: dùng capacity dư thừa với giá rẻ hơn, có thể bị thu hồi với báo trước ngắn. |
 | Zone resource stock-out (`ZONE_RESOURCE_POOL_EXHAUSTED`) | EC2 insufficient capacity (`InsufficientInstanceCapacity`) | Zone tạm thời không còn capacity dư cho machine type được yêu cầu, nên việc tạo VM — ở đây là 1 lệnh resize node pool hoặc 1 lần autoscaler thêm node — fail với `ZONE_RESOURCE_POOL_EXHAUSTED` (hoặc `…_WITH_DETAILS`). Đây không phải lỗi quota (lỗi quota là `QUOTA_EXCEEDED`), nên cách xử lý là đợi rồi thử lại. EC2 trả về `InsufficientInstanceCapacity` trong cùng tình huống. |
