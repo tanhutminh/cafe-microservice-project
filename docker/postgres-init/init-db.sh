@@ -1,6 +1,17 @@
 #!/bin/bash
 set -e
 
+: "${AUTH_SERVICE_DB_USERNAME:?must be set to a non-empty value in .env}"
+: "${AUTH_SERVICE_DB_PASSWORD:?must be set to a non-empty value in .env}"
+: "${MENU_SERVICE_DB_USERNAME:?must be set to a non-empty value in .env}"
+: "${MENU_SERVICE_DB_PASSWORD:?must be set to a non-empty value in .env}"
+: "${ORDER_SERVICE_DB_USERNAME:?must be set to a non-empty value in .env}"
+: "${ORDER_SERVICE_DB_PASSWORD:?must be set to a non-empty value in .env}"
+: "${INVENTORY_SERVICE_DB_USERNAME:?must be set to a non-empty value in .env}"
+: "${INVENTORY_SERVICE_DB_PASSWORD:?must be set to a non-empty value in .env}"
+: "${REPORT_SERVICE_DB_USERNAME:?must be set to a non-empty value in .env}"
+: "${REPORT_SERVICE_DB_PASSWORD:?must be set to a non-empty value in .env}"
+
 # Each service gets its own login role that owns its own database and, apart
 # from the bootstrap superuser, is the only role allowed to connect to it.
 # Postgres itself then refuses a service's role a connection to another
@@ -12,16 +23,20 @@ create_service_db() {
   local db="$1"
   local role="$2"
   local password="$3"
-  # $role and $password are interpolated raw below - $role as an unquoted SQL identifier,
-  # $password inside a quoted string literal. Safe as long as every call passes a trusted
-  # .env value with no quotes/whitespace/SQL syntax in it, but neither is sanitized: a $role
-  # containing whitespace or SQL syntax would inject arbitrary SQL, and a $password containing
-  # a single quote would break the string literal.
-  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" <<-EOSQL
-    CREATE ROLE $role LOGIN PASSWORD '$password';
-    CREATE DATABASE $db OWNER $role;
-    REVOKE CONNECT ON DATABASE $db FROM PUBLIC;
-    GRANT CONNECT ON DATABASE $db TO $role;
+  # Quoting the heredoc's delimiter ('EOSQL') stops the shell from expanding anything in it.
+  # psql fills in each value and quotes it. :"db" and :"role" become quoted identifiers, which
+  # keep their case and may hold any character. :'password' becomes a string literal. The
+  # password reaches psql through its environment, not its command line. Any user on the Docker
+  # host can read a process's command line, with ps for example. Only the process's own user and
+  # root can read its environment. log_min_error_statement keeps a failed statement, and the
+  # password in it, out of the server log.
+  password="$password" psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" -v db="$db" -v role="$role" <<-'EOSQL'
+    \getenv password password
+    SET log_min_error_statement = panic;
+    CREATE ROLE :"role" LOGIN PASSWORD :'password';
+    CREATE DATABASE :"db" OWNER :"role";
+    REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
+    GRANT CONNECT ON DATABASE :"db" TO :"role";
 EOSQL
 }
 
