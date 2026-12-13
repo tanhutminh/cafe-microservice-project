@@ -34,6 +34,7 @@ jobs:
             # patterns (target/, *-local.yml, charts/*/charts/*.tgz).
             scripts:
               - 'scripts/**'
+              - 'docker/**'
               - '.gitignore'
             charts:
               - 'charts/**'
@@ -127,7 +128,7 @@ jobs:
         run: >-
           docker run --rm -v "$PWD:/mnt:ro" -w /mnt
           koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
-          -x scripts/*.sh charts/*/files/*.sh
+          -x scripts/*.sh charts/*/files/*.sh docker/*/*.sh
 
       - name: Check consistency
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -166,6 +167,11 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 5
         run: bash scripts/deploy.test.sh
+
+      - name: Test the init-db script
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 2
+        run: bash docker/test/init-db.test.sh
 
       - id: java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
