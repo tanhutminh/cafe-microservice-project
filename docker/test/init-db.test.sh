@@ -49,6 +49,12 @@ if ! docker info > /dev/null 2>&1; then
   exit 1
 fi
 
+e_acute=$'\303\251'
+if [ "$(LC_ALL=C.UTF-8 bash -c 'v=$1; echo "${#v}"' _ "$e_acute")" != 1 ]; then
+  echo "ABORT - bash does not count characters under LC_ALL=C.UTF-8" >&2
+  exit 1
+fi
+
 image_re='^ *image: (postgres:[^[:space:]]+@sha256:[0-9a-f]{64})$'
 image_lines=$(grep -cE "$image_re" "$compose" || true)
 if [ "$image_lines" -ne 1 ]; then
@@ -134,6 +140,66 @@ for var in "${guarded[@]}"; do
   done
 done
 
+too_long="must be at most 63 bytes long in .env"
+reserved="must not start with pg_ or be public or none in .env"
+
+run_username_case() {
+  local var=$1 value=$2 kv args=(LC_ALL=C.UTF-8)
+  for kv in "${all_set[@]}"; do
+    [ "${kv%%=*}" = "$var" ] || args+=("$kv")
+  done
+  args+=("$var=$value")
+  run_guard_case "${args[@]}"
+}
+
+refused() {
+  [ "$rc" -ne 0 ] && grep -qF "$1: $2" "$work/err" && [ ! -s "$state/psql-calls" ]
+}
+
+accepted() {
+  [ "$rc" -eq 0 ] && [ "$(wc -l < "$state/psql-calls")" -eq 5 ]
+}
+
+a54=$(printf 'a%.0s' {1..54})
+a61=$(printf 'a%.0s' {1..61})
+a62=$(printf 'a%.0s' {1..62})
+a63=$(printf 'a%.0s' {1..63})
+a64=$(printf 'a%.0s' {1..64})
+
+for service in "${services[@]}"; do
+  var=${service}_SERVICE_DB_USERNAME
+  run_username_case "$var" "$a64"
+  refused "$var" "$too_long" && ok=true || ok=false
+  check "$var of 64 bytes: the script exits non-zero naming it, before running psql" "$ok"
+done
+
+run_username_case AUTH_SERVICE_DB_USERNAME "$a63"
+accepted && ok=true || ok=false
+check "a username of 63 bytes is accepted" "$ok"
+
+run_username_case AUTH_SERVICE_DB_USERNAME "$a62$e_acute"
+refused AUTH_SERVICE_DB_USERNAME "$too_long" && ok=true || ok=false
+check "a username of 63 characters but 64 bytes is refused, since the script counts bytes" "$ok"
+
+run_username_case AUTH_SERVICE_DB_USERNAME "$a61$e_acute"
+accepted && ok=true || ok=false
+check "a username of 63 bytes ending in a 2-byte character is accepted" "$ok"
+
+for service in "${services[@]}"; do
+  var=${service}_SERVICE_DB_USERNAME
+  for value in pg_ pg_x public none; do
+    run_username_case "$var" "$value"
+    refused "$var" "$reserved" && ok=true || ok=false
+    check "$var=$value: the script exits non-zero naming it, before running psql" "$ok"
+  done
+done
+
+for value in PG_x pgx xpg_ NONE nonex publicx; do
+  run_username_case AUTH_SERVICE_DB_USERNAME "$value"
+  accepted && ok=true || ok=false
+  check "username $value is accepted: Postgres reserves only lower-case pg_..., public and none" "$ok"
+done
+
 declare -A base_env=(
   [POSTGRES_USER]=postgres
   [POSTGRES_PASSWORD]=superpw
@@ -143,7 +209,7 @@ declare -A base_env=(
   [MENU_SERVICE_DB_PASSWORD]='menu"s3cr3t'
   [ORDER_SERVICE_DB_USERNAME]=order
   [ORDER_SERVICE_DB_PASSWORD]='order s3cr3t'
-  [INVENTORY_SERVICE_DB_USERNAME]='inv svc'
+  [INVENTORY_SERVICE_DB_USERNAME]="inv svc$a54$e_acute"
   [INVENTORY_SERVICE_DB_PASSWORD]="inv's3cr3t"
   [REPORT_SERVICE_DB_USERNAME]='Rep"ort'
   [REPORT_SERVICE_DB_PASSWORD]='report\s3cr3t'

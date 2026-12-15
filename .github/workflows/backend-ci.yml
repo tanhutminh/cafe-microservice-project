@@ -35,6 +35,7 @@ jobs:
             scripts:
               - 'scripts/**'
               - 'docker/**'
+              - 'docker-compose.yml'
               - '.gitignore'
             charts:
               - 'charts/**'
