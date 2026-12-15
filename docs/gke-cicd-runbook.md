@@ -983,9 +983,10 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   separate outputs, so the other jobs can skip when they're not relevant (this is the one place in
   the workflow that lists the paths; the bullets below refer to the outputs by name):
   - `backend` — `backend/**`;
-  - `scripts` — `scripts/**`, `docker/**` (the Postgres init script and its test suite) or the root
-    `.gitignore`, whose patterns `deploy.sh`'s repo-state check and `deploy.test.sh`'s cases rely
-    on;
+  - `scripts` — `scripts/**`, `docker/**` (the Postgres init script and its test suite),
+    `docker-compose.yml` (`init-db.test.sh` reads the Postgres image and healthcheck from it) or the
+    root `.gitignore`, whose patterns `deploy.sh`'s repo-state check and `deploy.test.sh`'s cases
+    rely on;
   - `charts` — `charts/**`;
   - `k8s` — `k8s/**`;
   - `dependabot` — `.github/dependabot.yml`;
@@ -1012,10 +1013,9 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   `deploy.test.sh` checks `deploy.sh` against files under `charts/` and `k8s/data-layer/`, and
   `charts` also because this job lints and tests the chart's own `wait-for-db` initContainer
   script. `dependabot` counts because this job validates `.github/dependabot.yml` against its
-  schema. `pins` counts because `check-consistency.sh` reads every file `pins` lists. It also counts
-  because `init-db.test.sh` reads the Postgres image and healthcheck from `docker-compose.yml`, one
-  of those files. The job runs two independent groups of checks; each runs even when the other
-  failed, so one failure never hides the other's result:
+  schema. `pins` counts because `check-consistency.sh` reads every file `pins` lists. The job runs
+  two independent groups of checks; each runs even when the other failed, so one failure never hides
+  the other's result:
   - the script checks: `shellcheck` over every script in `scripts/`, in the charts' `files/` and in
     `docker/`'s subdirectories, then `scripts/check-consistency.sh` and the Dependabot config check,
     then the five test suites, `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
@@ -1095,11 +1095,18 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
     any one of these variables unset or empty, the script must exit with an error naming it, before
     running `psql`.
 
+    For a `*_SERVICE_DB_USERNAME` longer than 63 bytes, or one that starts with `pg_` or is `public`
+    or `none`, the script must also exit with an error naming the variable, before running `psql`.
+    Under a UTF-8 locale, a 63-character name with a 2-byte character must be refused: the script
+    counts bytes, not characters. Names just inside the rules, such as one of exactly 63 bytes or
+    `PG_x`, must pass. The suite runs these cases under `LC_ALL=C.UTF-8`, and stops at the start if
+    bash doesn't count characters there.
+
     The suite then creates throwaway containers of `docker-compose.yml`'s Postgres image, with the
     data directory on tmpfs and no published ports. It copies the script into each and starts them.
-    With usernames and passwords that need quoting (letter case, a hyphen, a space, a reserved word,
-    quotes, `$`, a backtick, a backslash), the script must run to the end and the compose
-    healthcheck query must pass.
+    With usernames and passwords that need quoting (letter case, a hyphen, a space, an SQL keyword,
+    quotes, `$`, a backtick, a backslash), and a username of exactly 63 bytes that ends in a 2-byte
+    character, the script must run to the end and the compose healthcheck query must pass.
 
     Each role must log in to its own database with its name and password exactly as written. The
     suite's role logins go over TCP to the container's own IP address, where Postgres checks the
@@ -1559,8 +1566,8 @@ the next block run; on anything else the loop prints:
   `phase=""` line.
 - `failed` or anything else: the reason is in
   `kubectl get backup.postgresql.cnpg.io "$backup" -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.status.error}'`.
-  The cluster keeps running, with the nightly schedule suspended, so fix the cause and start again
-  from the backup block — or, to give the pause up, see "Troubleshooting resume", item 5.
+  The cluster keeps running, with the nightly schedule suspended, so start again from the backup
+  block — or, to give the pause up, see "Troubleshooting resume", item 5.
 
 Then hibernate Postgres:
 
@@ -1604,9 +1611,9 @@ gcloud compute instances list --filter="name~^gke-cafe-cluster-"
 ```
 
 The last command should list no instances. If one of the checks fails, nothing has been resized and
-both pools keep running. If a later command fails, fix the cause and rerun the whole block: the
-checks still pass, and resizing a pool that is already at 0 nodes changes nothing. If the nightly
-schedule isn't suspended, suspend it with
+both pools keep running. If a later command fails, rerun the whole block: the checks still pass, and
+resizing a pool that is already at 0 nodes changes nothing. If the nightly schedule isn't suspended,
+suspend it with
 `kubectl patch scheduledbackup.postgresql.cnpg.io cafe-postgres-daily-backup -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster --type=merge -p '{"spec":{"suspend":true}}'`.
 If Postgres isn't hibernated, finish the hibernation block first (see the notes after it). If a
 scratch `cafe-postgres-restore` is still there, run step 4 of "Rehearsing a restore", then rerun
@@ -1666,8 +1673,8 @@ kubectl rollout status deployment/inventory-service -n cafe --context gke_cafe-m
 The annotation check must print `off`, and the schedule check `false`; the schedule is lifted only
 once Postgres is ready, so the catch-up backup it may start finds Postgres up. A failed resize or
 a timed-out wait doesn't stop the lines after it — except that the other services are scaled up
-and waited for only once inventory-service is available. If a wait times out, fix the cause (see
-"Troubleshooting resume"), then rerun the block from that wait; every line from the first wait on
+and waited for only once inventory-service is available. If a wait times out, see
+"Troubleshooting resume", then rerun the block from that wait; every line from the first wait on
 is safe to repeat. For a failed resize, see item 3 there. Kafka's wait reads the broker pod rather
 than the `Kafka` resource, whose `Ready` condition can still be `True` from before the pause.
 `--replicas=1` matches the chart's `replicas` value. The services are waited for with
@@ -3118,7 +3125,8 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   riêng biệt, để các job còn lại có thể bỏ qua khi không liên quan (đây là nơi duy nhất trong
   workflow liệt kê các path; các mục bên dưới chỉ gọi output theo tên):
   - `backend` — `backend/**`;
-  - `scripts` — `scripts/**`, `docker/**` (script khởi tạo Postgres và bộ test của nó) hoặc
+  - `scripts` — `scripts/**`, `docker/**` (script khởi tạo Postgres và bộ test của nó),
+    `docker-compose.yml` (`init-db.test.sh` đọc image Postgres và healthcheck từ file này) hoặc
     `.gitignore` ở gốc repo, vì cơ chế kiểm tra trạng thái repo của `deploy.sh` và các case của
     `deploy.test.sh` dựa vào các pattern trong đó;
   - `charts` — `charts/**`;
@@ -3146,9 +3154,8 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   chiếu `deploy.sh` với các file trong `charts/` và `k8s/data-layer/`, và có `charts` còn vì job
   này lint và test script initContainer `wait-for-db` của chính chart. Có `dependabot` vì job này
   kiểm tra `.github/dependabot.yml` theo schema của nó. Có `pins` vì `check-consistency.sh` đọc mọi
-  file mà `pins` liệt kê. Có `pins` còn vì `init-db.test.sh` đọc image Postgres và healthcheck từ
-  `docker-compose.yml`, 1 trong các file đó. Job chạy 2 nhóm kiểm tra độc lập; mỗi nhóm vẫn chạy khi
-  nhóm kia fail, nên 1 lỗi không bao giờ che mất kết quả của nhóm còn lại:
+  file mà `pins` liệt kê. Job chạy 2 nhóm kiểm tra độc lập; mỗi nhóm vẫn chạy khi nhóm kia fail, nên
+  1 lỗi không bao giờ che mất kết quả của nhóm còn lại:
   - các kiểm tra script: `shellcheck` trên mọi script trong `scripts/`, trong `files/` của các
     chart và trong các thư mục con của `docker/`, rồi `scripts/check-consistency.sh` và bước kiểm
     tra config Dependabot, rồi 5 bộ test `scripts/check-consistency.test.sh`,
@@ -3229,11 +3236,18 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
     kể trên chưa được đặt hoặc rỗng, script phải thoát với 1 lỗi nêu tên biến đó, trước khi chạy
     `psql`.
 
+    Khi 1 `*_SERVICE_DB_USERNAME` dài hơn 63 byte, bắt đầu bằng `pg_`, hoặc có giá trị đúng bằng
+    `public` hay `none`, script cũng phải thoát với 1 lỗi nêu tên biến đó, trước khi chạy `psql`.
+    Trong locale UTF-8, 1 tên dài 63 ký tự trong đó có 1 ký tự 2 byte phải bị từ chối: script đếm
+    byte, không đếm ký tự. Các tên vừa đủ hợp lệ, chẳng hạn 1 tên dài đúng 63 byte hoặc `PG_x`, phải
+    được chấp nhận. Bộ test chạy các case này với `LC_ALL=C.UTF-8`, và dừng ngay từ đầu nếu bash
+    không đếm theo ký tự ở locale đó.
+
     Sau đó bộ test tạo các container tạm từ image Postgres của `docker-compose.yml`, với thư mục
     data nằm trên tmpfs và không publish port nào. Nó copy script vào từng container rồi khởi động
     chúng. Với các username và password cần quote (chữ hoa chữ thường, dấu gạch ngang, dấu cách, 1
-    từ khoá dành riêng, dấu nháy, `$`, dấu backtick, dấu backslash), script phải chạy tới cuối và
-    query healthcheck của compose phải pass.
+    từ khoá SQL, dấu nháy, `$`, dấu backtick, dấu backslash), và với 1 username dài đúng 63 byte kết
+    thúc bằng 1 ký tự 2 byte, script phải chạy tới cuối và query healthcheck của compose phải pass.
 
     Mỗi role phải đăng nhập được vào database của chính nó bằng đúng tên và password như đã ghi. Bộ
     test đăng nhập bằng các role qua TCP tới chính địa chỉ IP của container, nơi Postgres kiểm tra
@@ -3691,8 +3705,8 @@ backup này hoàn tất thì không còn backup nào đang chạy để bị l�
   `phase=""`.
 - `failed` hoặc giá trị khác: lý do nằm ở
   `kubectl get backup.postgresql.cnpg.io "$backup" -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster -o jsonpath='{.status.error}'`.
-  Cluster vẫn chạy, với lịch backup hằng đêm đang bị ngưng, nên hãy xử lý nguyên nhân rồi làm
-  lại từ block backup — hoặc, nếu muốn bỏ lần tạm dừng này, xem "Xử lý sự cố khi bật lại", mục 5.
+  Cluster vẫn chạy, với lịch backup hằng đêm đang bị ngưng, nên hãy làm lại từ block backup — hoặc,
+  nếu muốn bỏ lần tạm dừng này, xem "Xử lý sự cố khi bật lại", mục 5.
 
 Sau đó cho Postgres hibernate:
 
@@ -3736,9 +3750,8 @@ gcloud compute instances list --filter="name~^gke-cafe-cluster-"
 ```
 
 Lệnh cuối không được liệt kê instance nào. Nếu 1 bước kiểm tra fail thì chưa có gì bị resize và cả
-2 pool vẫn chạy. Nếu 1 lệnh sau đó fail, xử lý nguyên nhân rồi chạy lại cả block: các bước kiểm tra
-vẫn qua, và resize 1 pool vốn đã ở 0 node không thay đổi gì. Nếu lịch backup hằng đêm chưa ngưng,
-hãy ngưng nó bằng
+2 pool vẫn chạy. Nếu 1 lệnh sau đó fail, hãy chạy lại cả block: các bước kiểm tra vẫn qua, và resize
+1 pool vốn đã ở 0 node không thay đổi gì. Nếu lịch backup hằng đêm chưa ngưng, hãy ngưng nó bằng
 `kubectl patch scheduledbackup.postgresql.cnpg.io cafe-postgres-daily-backup -n cafe --context gke_cafe-microservices_us-central1-a_cafe-cluster --type=merge -p '{"spec":{"suspend":true}}'`.
 Nếu Postgres chưa hibernate, hãy chạy xong block hibernate trước (xem phần ngay sau block đó). Nếu
 cluster tạm `cafe-postgres-restore` vẫn còn, chạy bước 4 của "Tập dượt restore" rồi chạy lại block
@@ -3798,7 +3811,7 @@ Lệnh kiểm tra annotation phải in ra `off`, và lệnh kiểm tra lịch ba
 chỉ được mở lại khi Postgres đã sẵn sàng, nên backup bù mà nó có thể tạo ra sẽ thấy Postgres đang
 chạy. 1 lệnh resize bị fail hay 1 lệnh chờ bị timeout đều không chặn các dòng sau nó — trừ việc các
 service còn lại chỉ được scale lên và được chờ khi inventory-service đã sẵn sàng. Nếu 1 lệnh chờ
-bị timeout, sửa nguyên nhân (xem "Xử lý sự cố khi bật lại"), rồi chạy lại block từ lệnh chờ đó;
+bị timeout, hãy xem "Xử lý sự cố khi bật lại", rồi chạy lại block từ lệnh chờ đó;
 mọi dòng từ lệnh chờ đầu tiên trở đi đều chạy lại được an toàn. Với 1 lệnh resize bị fail, xem
 mục 3 ở đó. Lệnh chờ Kafka đọc pod broker chứ không đọc resource `Kafka`, vì condition `Ready` của
 resource này có thể vẫn là `True` từ trước lúc tạm dừng. `--replicas=1` khớp với giá trị `replicas`
