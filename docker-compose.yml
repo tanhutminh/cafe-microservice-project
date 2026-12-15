@@ -60,12 +60,12 @@ services:
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # Connects to report_db, the last database docker/postgres-init/init-db.sh creates, so the
-      # check passes only once that script has run to the end. If the script fails partway, the
-      # entrypoint exits, the restart policy starts the container again, and the entrypoint, now
-      # finding a data directory, skips the init scripts: the server runs without some services'
-      # roles and databases, and this check keeps it unhealthy, so `docker compose up` stops with
-      # "dependency failed to start" rather than starting the services (README.md's Troubleshooting
-      # has the fix).
+      # check passes only once that script has run to the end. If the script fails, the entrypoint
+      # exits, the restart policy starts the container again, and the entrypoint, now finding a data
+      # directory, skips the init scripts: the server runs without some or all services' roles and
+      # databases, and this check keeps it unhealthy, so `docker compose up` stops with "dependency
+      # failed to start" rather than starting the services (README.md's Troubleshooting has the
+      # fix).
       # -h localhost connects over TCP: while the init scripts run, the entrypoint's temporary
       # server accepts connections on the Unix socket only, so the check can't pass before the
       # entrypoint has replaced it with the real server. The image's pg_hba.conf trusts TCP
