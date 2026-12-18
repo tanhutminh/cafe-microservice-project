@@ -146,6 +146,11 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/SchemaStore/schemastore/d227d9f54eaf1a805de6c00e94c939f526a3da2f/src/schemas/json/dependabot-2.0.json -o "$RUNNER_TEMP/dependabot-2.0.json"
           "$RUNNER_TEMP/jv" "$RUNNER_TEMP/dependabot-2.0.json" .github/dependabot.yml
 
+      - name: Test the test helpers
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 2
+        run: bash scripts/test-helpers.test.sh
+
       - name: Test the check-consistency script
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 2

@@ -984,9 +984,9 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   the workflow that lists the paths; the bullets below refer to the outputs by name):
   - `backend` — `backend/**`;
   - `scripts` — `scripts/**`, `docker/**` (the Postgres init script and its test suite),
-    `docker-compose.yml` (`init-db.test.sh` reads the Postgres image and healthcheck from it) or the
-    root `.gitignore`, whose patterns `deploy.sh`'s repo-state check and `deploy.test.sh`'s cases
-    rely on;
+    `docker-compose.yml` (`init-db.test.sh` reads the Postgres image and healthcheck from it, and
+    `deploy.test.sh` reads the list of backend services) or the root `.gitignore`, whose patterns
+    `deploy.sh`'s repo-state check and `deploy.test.sh`'s cases rely on;
   - `charts` — `charts/**`;
   - `k8s` — `k8s/**`;
   - `dependabot` — `.github/dependabot.yml`;
@@ -1018,10 +1018,10 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   the other's result:
   - the script checks: `shellcheck` over every script in `scripts/`, in the charts' `files/` and in
     `docker/`'s subdirectories, then `scripts/check-consistency.sh` and the Dependabot config check,
-    then the five test suites, `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
-    `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` and
-    `docker/test/init-db.test.sh`. shellcheck runs from an image pinned by digest; the same command
-    lints locally:
+    then the six test suites, `scripts/test-helpers.test.sh`, `scripts/check-consistency.test.sh`,
+    `scripts/image-tag.test.sh`, `charts/cafe-service/files/wait-for-db.test.sh`,
+    `scripts/deploy.test.sh` and `docker/test/init-db.test.sh`. shellcheck runs from an image pinned
+    by digest; the same command lints locally:
 
     ```bash
     docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh docker/*/*.sh
@@ -1046,10 +1046,16 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
     on `workflow_dispatch`. GitHub checks the file again once it reaches `master`, so after merging
     a change to it, look at **Recent update jobs** (see "Dependabot" below).
 
-    `check-consistency.test.sh` runs the script on fixtures made from the files the script reads:
-    one fixture left unchanged, each of the others edited for one case. For each edit it requires
-    exactly the expected errors, or none when the edit breaks no check. It also fails unless the
-    `pins` filter lists exactly the files the script reads.
+    `test-helpers.test.sh` tests `scripts/test-helpers.sh`, which holds the functions that the other
+    five suites use to report their results. When a check in one of those suites fails, the indented
+    lines under its `FAIL` line show what the check saw, such as the exit code and output of the
+    script under test. If one of the five suites stops partway through its checks, it prints an
+    `ABORT` line that says how many had passed and how many had failed by then.
+
+    `check-consistency.test.sh` runs `check-consistency.sh` on fixtures made from the files the
+    script reads: one fixture left unchanged, each of the others edited for one case. For each edit
+    it requires exactly the expected errors, or none when the edit breaks no check. It also fails
+    unless the `pins` filter lists exactly the files the script reads.
 
     `image-tag.test.sh` runs `image-tag.sh` on fixture commits in a throwaway git repository,
     isolated from your git config and environment. The tag must be 16 lowercase hex characters and
@@ -1080,13 +1086,14 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
     fully successful run must make exactly the expected calls in order, with nothing on stderr and
     nothing on stdout but the chart build's, the upgrade's and the pod and Secret listings' output;
     and a failed upgrade must still point to the runbook. The real tools are never invoked (see Step
-    8 for what `deploy.sh` does). `deploy.test.sh` also fails if the registry path or the list of 6
-    services drifts between `deploy.sh`, `charts/cafe` and this workflow, all of which repeat them;
-    if `k8s/data-layer/` names no namespace, or any other than the one `deploy.sh` deploys into
-    (`cafe`); if the chart's DB-backed `progressDeadlineSeconds` no longer covers `wait-for-db`'s
-    window (read from `wait-for-db.sh`, which the template must inline exactly once) plus the
-    startup probe plus 2 minutes; or if `deploy.sh`'s Helm timeout doesn't exceed the largest
-    deadline in effect (counting the gateway's 600s default) by at least 2 minutes.
+    8 for what `deploy.sh` does). `deploy.test.sh` also fails if the registry path is not the same
+    in `deploy.sh`, `charts/cafe` and this workflow, or if the list of 6 services is not the same in
+    those three and in `docker-compose.yml`. It fails too if `k8s/data-layer/` names no namespace,
+    or any other than the one `deploy.sh` deploys into (`cafe`); if the chart's DB-backed
+    `progressDeadlineSeconds` no longer covers `wait-for-db`'s window (read from `wait-for-db.sh`,
+    which the template must inline exactly once) plus the startup probe plus 2 minutes; or if
+    `deploy.sh`'s Helm timeout doesn't exceed the largest deadline in effect (counting the gateway's
+    600s default) by at least 2 minutes.
 
     `init-db.test.sh` tests `docker/postgres-init/init-db.sh`. Unlike the other suites, it needs
     Docker. It first runs the script with a fake `psql`. With every `*_SERVICE_DB_USERNAME` and
@@ -3126,9 +3133,10 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   workflow liệt kê các path; các mục bên dưới chỉ gọi output theo tên):
   - `backend` — `backend/**`;
   - `scripts` — `scripts/**`, `docker/**` (script khởi tạo Postgres và bộ test của nó),
-    `docker-compose.yml` (`init-db.test.sh` đọc image Postgres và healthcheck từ file này) hoặc
-    `.gitignore` ở gốc repo, vì cơ chế kiểm tra trạng thái repo của `deploy.sh` và các case của
-    `deploy.test.sh` dựa vào các pattern trong đó;
+    `docker-compose.yml` (`init-db.test.sh` đọc image Postgres và healthcheck từ file này, còn
+    `deploy.test.sh` đọc danh sách backend service) hoặc `.gitignore` ở gốc repo, file chứa các
+    pattern mà cơ chế kiểm tra trạng thái repo của `deploy.sh` và các case của `deploy.test.sh`
+    dựa vào;
   - `charts` — `charts/**`;
   - `k8s` — `k8s/**`;
   - `dependabot` — `.github/dependabot.yml`;
@@ -3158,10 +3166,11 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   1 lỗi không bao giờ che mất kết quả của nhóm còn lại:
   - các kiểm tra script: `shellcheck` trên mọi script trong `scripts/`, trong `files/` của các
     chart và trong các thư mục con của `docker/`, rồi `scripts/check-consistency.sh` và bước kiểm
-    tra config Dependabot, rồi 5 bộ test `scripts/check-consistency.test.sh`,
-    `scripts/image-tag.test.sh`, `charts/cafe-service/files/wait-for-db.test.sh`,
-    `scripts/deploy.test.sh` và `docker/test/init-db.test.sh`. shellcheck chạy từ 1 image được pin
-    theo digest; cùng lệnh đó dùng để lint ở local:
+    tra config Dependabot, rồi 6 bộ test `scripts/test-helpers.test.sh`,
+    `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`,
+    `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` và
+    `docker/test/init-db.test.sh`. shellcheck chạy từ 1 image được pin theo digest; cùng lệnh đó
+    dùng để lint ở local:
 
     ```bash
     docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -x scripts/*.sh charts/*/files/*.sh docker/*/*.sh
@@ -3185,10 +3194,16 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
     GitHub kiểm tra lại file này khi nó vào tới `master`, nên sau khi merge 1 thay đổi của file, hãy
     xem **Recent update jobs** (ở mục "Dependabot" bên dưới).
 
-    `check-consistency.test.sh` chạy script trên các fixture tạo từ những file mà script đọc: 1
-    fixture giữ nguyên, mỗi fixture còn lại được sửa cho 1 case. Với mỗi chỗ sửa, nó đòi đúng các
-    lỗi mong đợi, hoặc không lỗi nào khi chỗ sửa không làm fail kiểm tra nào. Nó cũng fail nếu
-    filter `pins` không liệt kê đúng các file mà script đọc.
+    `test-helpers.test.sh` kiểm thử `scripts/test-helpers.sh`, file chứa các hàm mà 5 bộ test còn
+    lại dùng để báo kết quả. Khi 1 kiểm tra trong các bộ test đó fail, những dòng thụt vào dưới dòng
+    `FAIL` cho biết những gì kiểm tra đó nhận được, ví dụ exit code và output của script đang được
+    kiểm thử. Nếu 1 trong 5 bộ test đó dừng giữa lúc đang chạy các kiểm tra, nó in 1 dòng `ABORT`
+    kèm số kiểm tra đã pass và số kiểm tra đã fail tới lúc đó.
+
+    `check-consistency.test.sh` chạy `check-consistency.sh` trên các fixture tạo từ những file mà
+    script đọc: 1 fixture giữ nguyên, mỗi fixture còn lại được sửa cho 1 case. Với mỗi chỗ sửa, nó
+    đòi đúng các lỗi mong đợi, hoặc không lỗi nào khi chỗ sửa không làm fail kiểm tra nào. Nó cũng
+    fail nếu filter `pins` không liệt kê đúng các file mà script đọc.
 
     `image-tag.test.sh` chạy `image-tag.sh` trên các commit fixture trong 1 git repo tạm, cô lập
     khỏi config và môi trường git của bạn. Tag phải gồm 16 ký tự hex chữ thường và giữ nguyên khi
@@ -3220,13 +3235,13 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
     đúng thứ tự, không ghi gì ra stderr, và trên stdout chỉ có output của bước build chart, upgrade
     và việc liệt kê pod và Secret; còn 1 lần upgrade thất bại vẫn phải trỏ tới runbook. Các tool
     thật không bao giờ được gọi (xem Bước 8 để biết `deploy.sh` làm gì). `deploy.test.sh` cũng fail
-    nếu đường dẫn registry hoặc danh sách 6 service bị lệch giữa `deploy.sh`, `charts/cafe` và
-    workflow này, vì cả 3 đều lặp lại chúng; nếu `k8s/data-layer/` không ghi namespace nào, hoặc ghi
-    1 namespace khác với namespace mà `deploy.sh` deploy vào (`cafe`); nếu `progressDeadlineSeconds`
-    của các Deployment dùng DB không còn đủ cho khung chờ của `wait-for-db` (đọc từ
-    `wait-for-db.sh`, file mà template phải nhúng đúng 1 lần) cộng startup probe cộng 2 phút; hoặc
-    nếu timeout Helm của `deploy.sh` không lớn hơn deadline lớn nhất đang có hiệu lực (tính cả mặc
-    định 600s của gateway) ít nhất 2 phút.
+    nếu đường dẫn registry trong `deploy.sh`, `charts/cafe` và workflow này không khớp nhau, hoặc
+    nếu danh sách 6 service trong 3 nơi đó và `docker-compose.yml` không khớp nhau. Nó còn fail nếu
+    `k8s/data-layer/` không ghi namespace nào, hoặc ghi 1 namespace khác với namespace mà
+    `deploy.sh` deploy vào (`cafe`); nếu `progressDeadlineSeconds` của các Deployment dùng DB không
+    còn đủ cho khung chờ của `wait-for-db` (đọc từ `wait-for-db.sh`, file mà template phải nhúng
+    đúng 1 lần) cộng startup probe cộng 2 phút; hoặc nếu timeout Helm của `deploy.sh` không lớn hơn
+    deadline lớn nhất đang có hiệu lực (tính cả mặc định 600s của gateway) ít nhất 2 phút.
 
     `init-db.test.sh` kiểm thử `docker/postgres-init/init-db.sh`. Khác với các bộ test còn lại, nó
     cần Docker. Đầu tiên nó chạy script với 1 `psql` giả. Khi mọi `*_SERVICE_DB_USERNAME` và

@@ -6,10 +6,14 @@ unset CDPATH
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/.." && pwd)
 script="$here/check-consistency.sh"
+# shellcheck source=scripts/test-helpers.sh
+source "$here/test-helpers.sh"
 
 work=""
 cleanup() {
-  rm -rf -- "$work"
+  local code=$?
+  rm -rf -- "$work" || true
+  report_early_end "$code"
 }
 trap cleanup EXIT
 work=$(mktemp -d)
@@ -46,22 +50,9 @@ for file in "${files[@]}"; do
   sed 's/\r$//' "$repo/$file" >"$pristine/$file"
 done
 
-pass=0
-fail=0
 cases=0
 dir=""
 broken=""
-
-check() {
-  local desc=$1 ok=$2
-  if [ "$ok" = "true" ]; then
-    echo "ok - $desc"
-    pass=$((pass + 1))
-  else
-    echo "FAIL - $desc"
-    fail=$((fail + 1))
-  fi
-}
 
 fresh() {
   cases=$((cases + 1))
@@ -71,20 +62,35 @@ fresh() {
 }
 
 mutate() {
-  local rel=$1 expr=$2
-  sed -E "$expr" "$dir/$rel" >"$dir/$rel.new"
-  if cmp -s "$dir/$rel" "$dir/$rel.new"; then
+  local rel=$1 expr=$2 error
+  if ! error=$(sed -E "$expr" "$dir/$rel" 2>&1 >"$dir/$rel.new"); then
+    broken="the mutation '$expr' of $rel failed: $error"
+  elif cmp -s "$dir/$rel" "$dir/$rel.new"; then
     broken="the mutation '$expr' left $rel unchanged"
   fi
   mv "$dir/$rel.new" "$dir/$rel"
 }
 
+show_output() {
+  show "exit code" "$1"
+  show stdout "$(cat "$2.out")"
+  show stderr "$(cat "$2.err")"
+}
+
+show_case() {
+  local want
+  [ -z "$broken" ] || echo "$broken"
+  show_output "$status" "$dir"
+  for want in "$@"; do
+    grep -qxF -- "$want" "$dir.err" || echo "missing: $want"
+  done
+}
+
 expect() {
-  local desc=$1 status=0 ok=true want
+  local desc=$1 status=0 ok=true
   shift
   bash "$script" "$dir" >"$dir.out" 2>"$dir.err" || status=$?
   if [ -n "$broken" ]; then
-    echo "    $broken" >&2
     ok=false
   elif [ "$#" -eq 0 ]; then
     if [ "$status" -ne 0 ] || [ "$(cat "$dir.out")" != "check-consistency: all checks passed" ] || [ -s "$dir.err" ]; then
@@ -94,17 +100,8 @@ expect() {
     if [ "$status" -ne 1 ] || [ -s "$dir.out" ] || [ "$(printf '%s\n' "$@" | sort)" != "$(sort "$dir.err")" ]; then
       ok=false
     fi
-    for want in "$@"; do
-      if ! grep -qxF -- "$want" "$dir.err"; then
-        echo "    missing: $want" >&2
-        ok=false
-      fi
-    done
   fi
-  if [ "$ok" = false ]; then
-    sed 's/^/    got: /' "$dir.err" >&2
-  fi
-  check "$desc" "$ok"
+  check "$desc" "$ok" show_case "$@"
 }
 
 line_of() {
@@ -153,11 +150,8 @@ expect "the checked-in files agree"
 
 noarg_status=0
 (cd "$work" && bash "$script") >"$work/noarg.out" 2>"$work/noarg.err" || noarg_status=$?
-if [ "$noarg_status" -eq 0 ] && [ "$(cat "$work/noarg.out")" = "check-consistency: all checks passed" ] && [ ! -s "$work/noarg.err" ]; then
-  check "with no argument it checks the repository the script lives in, from any directory" true
-else
-  check "with no argument it checks the repository the script lives in, from any directory" false
-fi
+[ "$noarg_status" -eq 0 ] && [ "$(cat "$work/noarg.out")" = "check-consistency: all checks passed" ] && [ ! -s "$work/noarg.err" ] && noarg_ok=true || noarg_ok=false
+check "with no argument it checks the repository the script lives in, from any directory" "$noarg_ok" show_output "$noarg_status" "$work/noarg"
 
 fresh
 for file in "${files[@]}"; do
@@ -168,19 +162,13 @@ expect "CRLF line endings are read like LF"
 
 usage_status=0
 bash "$script" "$work" "$work" >"$work/usage.out" 2>"$work/usage.err" || usage_status=$?
-if [ "$usage_status" -eq 2 ] && [ ! -s "$work/usage.out" ] && [ "$(cat "$work/usage.err")" = "usage: check-consistency.sh [repo-root]" ]; then
-  check "two arguments print the usage and exit 2" true
-else
-  check "two arguments print the usage and exit 2" false
-fi
+[ "$usage_status" -eq 2 ] && [ ! -s "$work/usage.out" ] && [ "$(cat "$work/usage.err")" = "usage: check-consistency.sh [repo-root]" ] && usage_ok=true || usage_ok=false
+check "two arguments print the usage and exit 2" "$usage_ok" show_output "$usage_status" "$work/usage"
 
 usage_status=0
 bash "$script" "$work/no-such-dir" >"$work/usage.out" 2>"$work/usage.err" || usage_status=$?
-if [ "$usage_status" -eq 2 ] && [ ! -s "$work/usage.out" ] && [ "$(cat "$work/usage.err")" = "usage: check-consistency.sh [repo-root]" ]; then
-  check "a root that is not a directory prints the usage and exits 2" true
-else
-  check "a root that is not a directory prints the usage and exits 2" false
-fi
+[ "$usage_status" -eq 2 ] && [ ! -s "$work/usage.out" ] && [ "$(cat "$work/usage.err")" = "usage: check-consistency.sh [repo-root]" ] && usage_ok=true || usage_ok=false
+check "a root that is not a directory prints the usage and exits 2" "$usage_ok" show_output "$usage_status" "$work/usage"
 
 fresh
 rm "$dir/$kafka_cluster" "$dir/$readme"
@@ -534,12 +522,7 @@ mkdir "$work/empty"
 bash "$script" "$work/empty" >/dev/null 2>"$work/empty.err" || true
 read_files=$(sed -nE 's/^ERROR files: (.*): missing$/\1/p' "$work/empty.err" | sort)
 pins=$(awk '/^            pins:$/ { on = 1; next } on && !/^              - / { on = 0 } on' "$pristine/$workflow" | sed -nE "s/^              - '([^']+)'$/\\1/p" | sort)
-if [ -n "$pins" ] && [ "$pins" = "$read_files" ]; then
-  check "the workflow's pins filter lists exactly the files the script reads" true
-else
-  check "the workflow's pins filter lists exactly the files the script reads" false
-fi
+[ -n "$pins" ] && [ "$pins" = "$read_files" ] && pins_match=true || pins_match=false
+check "the workflow's pins filter lists exactly the files the script reads" "$pins_match" show_diff "pins filter" "$read_files" "${pins:-nothing}"
 
-echo
-echo "$pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+finish

@@ -18,25 +18,16 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 script=$script_dir/wait-for-db.sh
 template=$script_dir/../templates/deployment.yaml
 
-pass=0
-fail=0
-
-check() {
-  local desc=$1 ok=$2
-  if [ "$ok" = "true" ]; then
-    echo "ok - $desc"
-    pass=$((pass + 1))
-  else
-    echo "FAIL - $desc"
-    fail=$((fail + 1))
-  fi
-}
+# shellcheck source=scripts/test-helpers.sh
+source "$script_dir/../../../scripts/test-helpers.sh"
 
 # Everything the suite writes lives under $work. The trap is set before the mktemp, so it is
 # already in place once work is assigned; until then work is empty and the trap removes nothing.
 work=""
 cleanup() {
-  rm -rf -- "$work"
+  local code=$?
+  rm -rf -- "$work" || true
+  report_early_end "$code"
 }
 trap cleanup EXIT
 work=$(mktemp -d)
@@ -127,103 +118,122 @@ run_case() {
   rc=0
   FAKE_STATE=$state FAKE_DATE_ARGS=$date_args FAKE_PSQL_RESULTS=$1 FAKE_DATES=$2 \
     PATH="$fakes:$PATH" timeout 10 sh "$script" > "$work/out" 2> "$work/err" || rc=$?
-  if [ "$rc" -eq 124 ]; then
-    echo "note - the script was still running after 10s and was killed" >&2
-  fi
+}
+
+show_file() {
+  local total
+  total=$(wc -l < "$2")
+  show "$1" "$(head -n 20 "$2")"
+  [ "$total" -le 20 ] || echo "$1: ... ($total lines in total)"
+}
+
+show_case() {
+  show "exit code" "$rc"
+  [ "$rc" -ne 124 ] || echo "the script was still running after 10s and was killed"
+  show_file stderr "$work/err"
+  show_file stdout "$work/out"
+  [ "$#" -eq 0 ] || show "expected stdout" "$1"
+  show_file "psql calls" "$state/psql-calls"
+  show_file sleeps "$state/sleeps"
 }
 
 # --- the first attempt succeeds ---
 run_case "OK" "1000"
 [ "$rc" -eq 0 ] && [ ! -s "$work/out" ] && [ ! -s "$work/err" ] && [ ! -s "$state/sleeps" ] \
   && first_try_silent=true || first_try_silent=false
-check "a database that answers at once: exits 0, logs nothing and never sleeps" "$first_try_silent"
+check "a database that answers at once: exits 0, logs nothing and never sleeps" "$first_try_silent" show_case
 
 [ "$(cat "$state/psql-calls")" = "2|-c|SELECT 1|" ] && psql_args_exact=true || psql_args_exact=false
-check "psql gets exactly two arguments, -c and SELECT 1 (the connection comes from PG* variables)" "$psql_args_exact"
+check "psql gets exactly two arguments, -c and SELECT 1 (the connection comes from PG* variables)" "$psql_args_exact" show_case
 
 # --- the same error repeats, then the database answers ---
 run_case $'connection refused\nconnection refused\nOK' "1000 1001 1002"
 [ "$rc" -eq 0 ] && [ "$(cat "$work/out")" = "waiting for db: connection refused" ] && [ ! -s "$work/err" ] \
   && same_error_logged_once=true || same_error_logged_once=false
-check "a repeated error is logged once, on stdout only, and a later success exits 0" "$same_error_logged_once"
+check "a repeated error is logged once, on stdout only, and a later success exits 0" "$same_error_logged_once" show_case
 
 [ "$(cat "$state/sleeps")" = $'3\n3' ] && sleeps_per_failure=true || sleeps_per_failure=false
-check "it sleeps 3s after each failed attempt, and not after the successful one" "$sleeps_per_failure"
+check "it sleeps 3s after each failed attempt, and not after the successful one" "$sleeps_per_failure" show_case
 
 ! grep -qF "psql stdout" "$work/out" && stdout_not_logged=true || stdout_not_logged=false
-check "psql's stdout is never logged, only its stderr" "$stdout_not_logged"
+check "psql's stdout is never logged, only its stderr" "$stdout_not_logged" show_case
 
 # --- the error changes between attempts ---
 run_case $'connection refused\ntimeout expired\ntimeout expired\nconnection refused\nOK' "1000 1001 1002 1003 1004"
 expected_log=$'waiting for db: connection refused\nwaiting for db: timeout expired\nwaiting for db: connection refused'
 [ "$rc" -eq 0 ] && [ "$(cat "$work/out")" = "$expected_log" ] && [ ! -s "$work/err" ] \
   && changed_error_logged=true || changed_error_logged=false
-check "each change of error is logged again, on stdout only; repeats of it are not" "$changed_error_logged"
+check "each change of error is logged again, on stdout only; repeats of it are not" "$changed_error_logged" show_case "$expected_log"
 
 # --- a failure with nothing on stderr ---
 run_case $'EMPTY\nEMPTY\nOK' "1000 1001 1002"
 [ "$rc" -eq 0 ] && [ "$(cat "$work/out")" = "waiting for db: " ] && [ ! -s "$work/err" ] \
   && empty_error_logged_once=true || empty_error_logged_once=false
-check "a failure with an empty error is still logged, once, on stdout only" "$empty_error_logged_once"
+check "a failure with an empty error is still logged, once, on stdout only" "$empty_error_logged_once" show_case
 
 # --- an error containing a backslash sequence ---
 # Logged verbatim: an `echo` under dash (ubuntu's sh) would act on the `\c` and cut the line short.
 run_case $'refused \\c here\nOK' "1000 1001"
 [ "$rc" -eq 0 ] && [ "$(cat "$work/out")" = 'waiting for db: refused \c here' ] && [ ! -s "$work/err" ] \
   && backslash_error_verbatim=true || backslash_error_verbatim=false
-check "an error containing a backslash sequence is logged verbatim" "$backslash_error_verbatim"
+check "an error containing a backslash sequence is logged verbatim" "$backslash_error_verbatim" show_case
 
 # --- the 600s window, at its boundary ---
 run_case $'connection refused\nOK' "1000 1599"
 [ "$rc" -eq 0 ] && [ "$(cat "$state/psql-count")" -eq 2 ] && [ "$(cat "$work/out")" = "waiting for db: connection refused" ] \
   && [ ! -s "$work/err" ] && keeps_waiting_at_599=true || keeps_waiting_at_599=false
-check "599s after the start it sleeps and tries again" "$keeps_waiting_at_599"
+check "599s after the start it sleeps and tries again" "$keeps_waiting_at_599" show_case
 
 run_case $'connection refused\ntimeout expired' "1000 1599 1600"
 expected_log=$'waiting for db: connection refused\nwaiting for db: timeout expired\ntimeout waiting for db; last psql error: timeout expired'
 [ "$rc" -eq 1 ] && [ "$(cat "$work/out")" = "$expected_log" ] && [ ! -s "$work/err" ] \
   && [ "$(cat "$state/psql-count")" -eq 2 ] && [ "$(cat "$state/sleeps")" = "3" ] \
   && times_out_at_600=true || times_out_at_600=false
-check "600s after the start it exits 1 naming the last error, without sleeping or trying again" "$times_out_at_600"
+check "600s after the start it exits 1 naming the last error, without sleeping or trying again" "$times_out_at_600" show_case "$expected_log"
 
 # --- the clock ---
 [ "$(sort -u "$date_args")" = "1|+%s|" ] && date_as_epoch=true || date_as_epoch=false
-check "date is only ever called as \`date +%s\` (epoch seconds, which the window arithmetic needs)" "$date_as_epoch"
+check "date is only ever called as \`date +%s\` (epoch seconds, which the window arithmetic needs)" "$date_as_epoch" show "date calls" "$(sort -u "$date_args")"
 
 # --- the environment the Deployment template gives the script ---
 # The script's bare `psql` takes its whole connection from these libpq variables, so each must be
 # set exactly once in the wait-for-db initContainer. These greps match whole lines, so they also
 # depend on the template's exact YAML layout.
 wait_for_db_block=$(sed -n '/^ *- name: wait-for-db$/,/^ *resources:/p' "$template")
+show_env() {
+  show "variables that don't match" "${wrong_vars[*]}"
+  grep -nE 'name: PG|key: ' "$template"
+}
 env_complete=true
+wrong_vars=()
 for var in PGHOST PGUSER PGPASSWORD PGDATABASE PGCONNECT_TIMEOUT; do
   [ "$(grep -cE "^ *- (\{name: |name: )${var}([,}]|\$)" <<< "$wait_for_db_block" || true)" -eq 1 ] \
-    || env_complete=false
+    || { env_complete=false; wrong_vars+=("$var"); }
 done
-check "the template sets PGHOST, PGUSER, PGPASSWORD, PGDATABASE and PGCONNECT_TIMEOUT exactly once each for wait-for-db" "$env_complete"
+check "the template sets PGHOST, PGUSER, PGPASSWORD, PGDATABASE and PGCONNECT_TIMEOUT exactly once each for wait-for-db" "$env_complete" show_env
 
 # The user and password come from the credentials Secret's matching keys.
 secret_keys_match=true
+wrong_vars=()
 for pair in PGUSER:username PGPASSWORD:password; do
   [ "$(grep -A2 -E "^ *- name: ${pair%%:*}\$" <<< "$wait_for_db_block" | grep -cE "key: ${pair#*:}\}\$" || true)" -eq 1 ] \
-    || secret_keys_match=false
+    || { secret_keys_match=false; wrong_vars+=("${pair%%:*}"); }
 done
-check "PGUSER and PGPASSWORD come from the credentials Secret's username and password keys" "$secret_keys_match"
+check "PGUSER and PGPASSWORD come from the credentials Secret's username and password keys" "$secret_keys_match" show_env
 
 # The host and database come from the chart's own db values, each from its own.
 db_values_match=true
+wrong_vars=()
 for pair in PGHOST:host PGDATABASE:name; do
   grep -qE "^ *- \{name: ${pair%%:*}, value: \{\{ \.Values\.db\.${pair#*:} \| quote \}\}\}\$" <<< "$wait_for_db_block" \
-    || db_values_match=false
+    || { db_values_match=false; wrong_vars+=("${pair%%:*}"); }
 done
-check "PGHOST and PGDATABASE come from the chart's db.host and db.name values" "$db_values_match"
+check "PGHOST and PGDATABASE come from the chart's db.host and db.name values" "$db_values_match" show_env
 
 # 0 would mean "wait indefinitely" to libpq - the very hang the variable is there to prevent - and
 # a Kubernetes env value must be a quoted string.
 grep -qE '^ *- \{name: PGCONNECT_TIMEOUT, value: "[1-9][0-9]*"\}$' <<< "$wait_for_db_block" \
   && timeout_positive=true || timeout_positive=false
-check "PGCONNECT_TIMEOUT is a quoted positive number of seconds" "$timeout_positive"
+check "PGCONNECT_TIMEOUT is a quoted positive number of seconds" "$timeout_positive" show "line in the template" "$(grep -n 'PGCONNECT_TIMEOUT' "$template" || true)"
 
-echo
-echo "$pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+finish

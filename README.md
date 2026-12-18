@@ -318,7 +318,7 @@ charts/     Helm charts for the real GKE deployment: cafe-service (reusable per-
 k8s/        Plain K8s/CNPG/Strimzi manifests for the data layer (Postgres cluster +
             storage class + backups, Kafka cluster) and Helm values overrides for
             cluster-wide operators (currently just Strimzi's)
-scripts/    Standalone shell scripts; each one below has a sibling *.test.sh suite that CI runs:
+scripts/    Shell scripts; each one below has a sibling *.test.sh suite that CI runs:
             - image-tag.sh: computes a backend service's content-hash image tag; used by
               CI and by local deploys
             - deploy.sh: deploys the 6 backend services' images for the checked-out
@@ -327,6 +327,8 @@ scripts/    Standalone shell scripts; each one below has a sibling *.test.sh sui
               or Java version, the Postgres or Kafka digest, the shellcheck image)
               differ, or when an image in docker-compose.yml or a base image in
               backend/Dockerfile has no digest; run by CI
+            - test-helpers.sh: holds the functions that the other scripts' test suites, here
+              and in charts/ and docker/, use to report their results
 .github/    GitHub configuration (see Testing below and docs/gke-cicd-runbook.md's
             Step 9):
             - workflows/backend-ci.yml: the CI workflow
@@ -375,7 +377,14 @@ docker compose down                         # stop and remove all containers; th
 docker compose down -v                      # same, but also wipes Postgres and Kafka data — use for a genuinely clean slate
 ```
 
-Values in `.env` must follow a few rules. Each `*_SERVICE_DB_USERNAME` and `DB_USERNAME` must be at most 63 bytes long. A letter with a diacritic usually takes 2 or 3 bytes (`é` 2, `ệ` 3). A username must not start with `pg_` or be `public` or `none`: Postgres reserves those names. All six usernames must be different; letter case counts. `DB_USERNAME` also must not contain `"`, `'`, `$` or `\`. The Postgres image creates the roles from these usernames only when it initializes a new volume, so a later change in `.env` doesn't reach them.
+Values in `.env` must follow a few rules:
+
+- Each `*_SERVICE_DB_USERNAME` and `DB_USERNAME` must be at most 63 bytes long. A letter with a diacritic usually takes 2 or 3 bytes (`é` 2, `ệ` 3).
+- A username must not start with `pg_` or be `public` or `none`, all in lowercase: Postgres reserves those names.
+- All six usernames must be different; letter case counts.
+- `DB_USERNAME` also must not contain `"`, `'`, `$` or `\`.
+
+The roles are created from these usernames only when the Postgres image initializes a new volume, so a later change in `.env` doesn't reach them.
 
 Compose replaces `$name` in an unquoted or double-quoted value with that variable's value, or with an empty string if it isn't set. To keep a `$`, write each `$` as `$$`, or single-quote the whole value, which keeps it exactly as written. Don't do both: inside single quotes, `$$` stays `$$`. If the value itself contains both a `$` and a `'` (e.g. `it's$abc`), write each `$` as `$$` and don't single-quote the value (e.g. `it's$$abc` or `"it's$$abc"`).
 
@@ -441,9 +450,9 @@ Modules that opt into the `jacoco-maven-plugin` (declared once in the parent pom
 
 [`.github/workflows/backend-ci.yml`](.github/workflows/backend-ci.yml) runs these jobs:
 
-- `changes`: computes which parts of the repo changed (backend, the scripts in `scripts/` and `docker/`, charts, k8s, the Dependabot config, the workflow file, the files `scripts/check-consistency.sh` reads); `test` and `validate-manifests` gate on its outputs.
+- `changes`: computes which of these parts of the repo changed: backend, the scripts in `scripts/` and `docker/` (with `docker-compose.yml` and `.gitignore`, which their tests rely on), charts, k8s, the Dependabot config, the workflow file, and the files that `scripts/check-consistency.sh` reads. `test` and `validate-manifests` gate on its outputs.
 - `gitleaks`: a secret scan on every push to `master`, every pull request update and every manual `workflow_dispatch` run.
-- `test`, script checks: `shellcheck` over every script in `scripts/`, in the charts' `files/` and in `docker/`'s subdirectories, then `scripts/check-consistency.sh`, a check of `.github/dependabot.yml` against its schema, and the five test suites `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`, `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` and `docker/test/init-db.test.sh`. `check-consistency.sh` fails when the copies of a pin differ: the Postgres, Kafka or Java version, the Postgres or Kafka digest, or the shellcheck image. It also fails when an image in `docker-compose.yml` or a base image in `backend/Dockerfile` has no digest. The Dependabot config check runs only when `.github/dependabot.yml` or the workflow file changed, or on `workflow_dispatch`.
+- `test`, script checks: `shellcheck` over every script in `scripts/`, in the charts' `files/` and in `docker/`'s subdirectories, then `scripts/check-consistency.sh`, a check of `.github/dependabot.yml` against its schema, and the six test suites `scripts/test-helpers.test.sh`, `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`, `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` and `docker/test/init-db.test.sh`. `check-consistency.sh` fails when the copies of a pin differ: the Postgres, Kafka or Java version, the Postgres or Kafka digest, or the shellcheck image. It also fails when an image in `docker-compose.yml` or a base image in `backend/Dockerfile` has no digest. The Dependabot config check runs only when `.github/dependabot.yml` or the workflow file changed, or on `workflow_dispatch`.
 - `test`, Maven checks: `spotless:check`, the full `mvn test` reactor and `mvn jacoco:check` against the per-module floors above; they run when `backend/` or the workflow file changed, on `workflow_dispatch`, and on every push to `master` on which `test` runs.
 - `validate-manifests`: a guard that no data-layer resource (CNPG, Strimzi or Barman resources, or a StorageClass) is added under `charts/*/templates/`, then a check that no test suite leaks into the packaged subchart, `helm lint`, a per-service render check of the charts, and `kubeconform` validation of the `k8s/data-layer/` manifests against their schemas; `kubeconform` runs only when `k8s/` or the workflow file changed, or on `workflow_dispatch`.
 - `build-and-push`: on `master`, once `test` and `gitleaks` pass, builds (packaging only; the tests already ran in `test`) and pushes each service's image not already in Artifact Registry, tagged by content hash (see [`scripts/image-tag.sh`](scripts/image-tag.sh)); a push on which `test` doesn't run builds nothing.
@@ -884,7 +893,7 @@ charts/     Helm chart cho deploy thật lên GKE: cafe-service (chart tái sử
 k8s/        Manifest K8s/CNPG/Strimzi thuần cho tầng dữ liệu (Postgres cluster +
             storage class + backup, Kafka cluster) và các file values override Helm
             cho operator dùng chung toàn cluster (hiện chỉ có của Strimzi)
-scripts/    Shell script độc lập; mỗi script dưới đây có 1 bộ *.test.sh đi kèm do CI chạy:
+scripts/    Các shell script; mỗi script dưới đây có 1 bộ *.test.sh đi kèm do CI chạy:
             - image-tag.sh: tính tag content-hash cho image của 1 backend service; dùng bởi
               cả CI lẫn deploy local
             - deploy.sh: deploy image của 6 backend service ứng với commit đang checkout lên
@@ -893,6 +902,8 @@ scripts/    Shell script độc lập; mỗi script dưới đây có 1 bộ *.t
               Kafka hay Java, digest của Postgres hay Kafka, image shellcheck) bị lệch
               nhau, hoặc khi 1 image trong docker-compose.yml hay 1 base image trong
               backend/Dockerfile không có digest; do CI chạy
+            - test-helpers.sh: chứa các hàm mà bộ test của các script khác (trong scripts/,
+              charts/ và docker/) dùng để báo kết quả
 .github/    Cấu hình GitHub (xem mục Kiểm thử bên dưới và Bước 9 của
             docs/gke-cicd-runbook.md):
             - workflows/backend-ci.yml: workflow CI
@@ -942,7 +953,14 @@ docker compose down                         # dừng và xoá toàn bộ contain
 docker compose down -v                      # như trên, nhưng xoá luôn data Postgres và Kafka — dùng khi muốn làm sạch hoàn toàn
 ```
 
-Các giá trị trong `.env` phải tuân theo vài quy tắc. Mỗi `*_SERVICE_DB_USERNAME` và `DB_USERNAME` chỉ được dài tối đa 63 byte. Thường thì 1 chữ cái có dấu chiếm 2 hoặc 3 byte (`é` 2, `ệ` 3). Username không được bắt đầu bằng `pg_`, và không được là `public` hay `none`: Postgres dành riêng các tên đó. Cả 6 username phải khác nhau; chữ hoa và chữ thường được phân biệt. `DB_USERNAME` còn không được chứa `"`, `'`, `$` hay `\`. Image Postgres chỉ tạo các role từ những username này khi khởi tạo 1 volume mới, nên 1 thay đổi sau đó trong `.env` không được áp dụng cho các role này.
+Các giá trị trong `.env` phải tuân theo vài quy tắc:
+
+- Mỗi `*_SERVICE_DB_USERNAME` và `DB_USERNAME` chỉ được dài tối đa 63 byte. Thường thì 1 chữ cái có dấu chiếm 2 hoặc 3 byte (`é` 2, `ệ` 3).
+- Username không được bắt đầu bằng `pg_`, và không được là `public` hay `none` (tất cả đều viết thường): Postgres dành riêng các tên đó.
+- Cả 6 username phải khác nhau; chữ hoa và chữ thường được phân biệt.
+- `DB_USERNAME` còn không được chứa `"`, `'`, `$` hay `\`.
+
+Việc tạo các role từ những username này chỉ diễn ra khi image Postgres khởi tạo 1 volume mới, nên các thay đổi sau đó trong `.env` không ảnh hưởng tới những role đã tạo.
 
 Với 1 giá trị không đặt trong dấu nháy, hoặc đặt trong nháy kép, Compose thay `$name` bằng giá trị của biến cùng tên, hoặc bằng chuỗi rỗng nếu biến đó chưa được đặt. Để giữ dấu `$`, hãy viết mỗi `$` thành `$$`, hoặc đặt cả giá trị trong nháy đơn để nó được giữ đúng như đã viết. Đừng làm cả hai: trong nháy đơn, `$$` vẫn là `$$`. Nếu bản thân giá trị có chứa cả ký tự `$` lẫn ký tự `'` (vd `it's$abc`), hãy viết mỗi `$` thành `$$` và đừng đặt giá trị trong dấu nháy đơn (vd `it's$$abc` hoặc `"it's$$abc"`).
 
@@ -1008,9 +1026,9 @@ Module nào bật `jacoco-maven-plugin` (khai báo 1 lần ở `pluginManagement
 
 [`.github/workflows/backend-ci.yml`](.github/workflows/backend-ci.yml) gồm các job sau:
 
-- `changes`: xác định những phần nào của repo có thay đổi (backend, các script trong `scripts/` và `docker/`, charts, k8s, config Dependabot, chính file workflow, các file mà `scripts/check-consistency.sh` đọc); `test` và `validate-manifests` dựa vào output của job này để quyết định có chạy hay không.
+- `changes`: xác định những phần nào sau đây của repo có thay đổi: backend, các script trong `scripts/` và `docker/` (cùng với `docker-compose.yml` và `.gitignore`, 2 file mà test của các script này cần tới), charts, k8s, config Dependabot, chính file workflow, và các file mà `scripts/check-consistency.sh` đọc. `test` và `validate-manifests` dựa vào output của job này để quyết định có chạy hay không.
 - `gitleaks`: quét secret ở mọi lần push lên `master`, mỗi lần cập nhật pull request và mọi lần chạy `workflow_dispatch` thủ công.
-- `test`, phần kiểm tra script: `shellcheck` trên mọi script trong `scripts/`, trong `files/` của các chart và trong các thư mục con của `docker/`, rồi `scripts/check-consistency.sh`, bước kiểm tra `.github/dependabot.yml` theo schema của nó, và 5 bộ test `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`, `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` và `docker/test/init-db.test.sh`. `check-consistency.sh` fail khi các bản sao của 1 pin bị lệch nhau: phiên bản Postgres, Kafka hay Java, digest của Postgres hay Kafka, hoặc image shellcheck. Nó cũng fail khi 1 image trong `docker-compose.yml` hay 1 base image trong `backend/Dockerfile` không có digest. Bước kiểm tra config Dependabot chỉ chạy khi `.github/dependabot.yml` hoặc file workflow có thay đổi, hoặc khi chạy `workflow_dispatch`.
+- `test`, phần kiểm tra script: `shellcheck` trên mọi script trong `scripts/`, trong `files/` của các chart và trong các thư mục con của `docker/`, rồi `scripts/check-consistency.sh`, bước kiểm tra `.github/dependabot.yml` theo schema của nó, và 6 bộ test `scripts/test-helpers.test.sh`, `scripts/check-consistency.test.sh`, `scripts/image-tag.test.sh`, `charts/cafe-service/files/wait-for-db.test.sh`, `scripts/deploy.test.sh` và `docker/test/init-db.test.sh`. `check-consistency.sh` fail khi các bản sao của 1 pin bị lệch nhau: phiên bản Postgres, Kafka hay Java, digest của Postgres hay Kafka, hoặc image shellcheck. Nó cũng fail khi 1 image trong `docker-compose.yml` hay 1 base image trong `backend/Dockerfile` không có digest. Bước kiểm tra config Dependabot chỉ chạy khi `.github/dependabot.yml` hoặc file workflow có thay đổi, hoặc khi chạy `workflow_dispatch`.
 - `test`, các kiểm tra Maven: `spotless:check`, toàn bộ reactor `mvn test` và `mvn jacoco:check` với các sàn coverage theo từng module ở trên; chúng chạy khi `backend/` hoặc file workflow có thay đổi, khi chạy `workflow_dispatch`, và ở mọi lần push lên `master` mà `test` có chạy.
 - `validate-manifests`: kiểm tra không có resource tầng dữ liệu nào (resource CNPG, Strimzi hoặc Barman, hay 1 StorageClass) bị thêm vào `charts/*/templates/`, rồi kiểm tra không có bộ test nào lọt vào subchart đã đóng gói, `helm lint`, kiểm tra render chart cho từng service, và dùng `kubeconform` kiểm tra các manifest trong `k8s/data-layer/` theo schema của chúng; `kubeconform` chỉ chạy khi `k8s/` hoặc file workflow có thay đổi, hoặc khi chạy `workflow_dispatch`.
 - `build-and-push`: trên `master`, sau khi `test` và `gitleaks` pass, build (chỉ đóng gói; test đã chạy trong `test`) và push image của từng service chưa có sẵn trên Artifact Registry, gắn tag theo content hash (xem [`scripts/image-tag.sh`](scripts/image-tag.sh)); 1 lần push mà `test` không chạy thì không build gì.
@@ -1106,7 +1124,7 @@ Trên bản checkout Windows có `core.autocrlf=true`, Git ghi working copy vớ
 - **1 service cứ khởi động lại liên tục với `password authentication failed`** — bản thân Postgres vẫn healthy, nên `docker compose up -d` không báo lỗi gì.
   - Chi tiết lỗi: `docker compose logs <service>` báo `password authentication failed for user "<name>"`, với `<name>` là `*_SERVICE_DB_USERNAME` của service đó trong `.env`.
 
-    Nguyên nhân: `*_SERVICE_DB_USERNAME` hoặc `*_SERVICE_DB_PASSWORD` của service trong `.env` không khớp với role của nó trong volume Postgres. `docker/postgres-init/init-db.sh` chỉ tạo các role khi image khởi tạo 1 volume mới, nên 1 thay đổi sau đó trong `.env` không được áp dụng cho các role này. Khi username bị đổi, service nhận cùng 1 thông báo lỗi như khi password bị đổi, vì Postgres chỉ cho client biết là password sai. `docker compose logs postgres` phân biệt được 2 trường hợp: khi username bị đổi, Postgres ghi `DETAIL:  Role "<name>" does not exist.` vào log, ngay sau dòng lỗi.
+    Nguyên nhân: `*_SERVICE_DB_USERNAME` hoặc `*_SERVICE_DB_PASSWORD` của service trong `.env` không khớp với role của nó trong volume Postgres. `docker/postgres-init/init-db.sh` chỉ tạo các role khi image khởi tạo 1 volume mới, nên các thay đổi sau đó trong `.env` không ảnh hưởng tới những role đã tạo. Khi username bị đổi, service nhận cùng 1 thông báo lỗi như khi password bị đổi, vì Postgres chỉ cho client biết là password sai. `docker compose logs postgres` phân biệt được 2 trường hợp: khi username bị đổi, Postgres ghi `DETAIL:  Role "<name>" does not exist.` vào log, ngay sau dòng lỗi.
 
     Cách sửa: làm theo 1 trong các trường hợp dưới đây:
 
