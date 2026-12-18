@@ -377,7 +377,14 @@ docker compose down                         # stop and remove all containers; th
 docker compose down -v                      # same, but also wipes Postgres and Kafka data — use for a genuinely clean slate
 ```
 
-Values in `.env` must follow a few rules. Each `*_SERVICE_DB_USERNAME` and `DB_USERNAME` must be at most 63 bytes long. A letter with a diacritic usually takes 2 or 3 bytes (`é` 2, `ệ` 3). A username must not start with `pg_` or be `public` or `none`: Postgres reserves those names. All six usernames must be different; letter case counts. `DB_USERNAME` also must not contain `"`, `'`, `$` or `\`. The roles are created from these usernames only when the Postgres image initializes a new volume, so a later change in `.env` doesn't reach them.
+Values in `.env` must follow a few rules:
+
+- Each `*_SERVICE_DB_USERNAME` and `DB_USERNAME` must be at most 63 bytes long. A letter with a diacritic usually takes 2 or 3 bytes (`é` 2, `ệ` 3).
+- A username must not start with `pg_` or be `public` or `none`, all in lowercase: Postgres reserves those names.
+- All six usernames must be different; letter case counts.
+- `DB_USERNAME` also must not contain `"`, `'`, `$` or `\`.
+
+The roles are created from these usernames only when the Postgres image initializes a new volume, so a later change in `.env` doesn't reach them.
 
 Compose replaces `$name` in an unquoted or double-quoted value with that variable's value, or with an empty string if it isn't set. To keep a `$`, write each `$` as `$$`, or single-quote the whole value, which keeps it exactly as written. Don't do both: inside single quotes, `$$` stays `$$`. If the value itself contains both a `$` and a `'` (e.g. `it's$abc`), write each `$` as `$$` and don't single-quote the value (e.g. `it's$$abc` or `"it's$$abc"`).
 
@@ -946,7 +953,14 @@ docker compose down                         # dừng và xoá toàn bộ contain
 docker compose down -v                      # như trên, nhưng xoá luôn data Postgres và Kafka — dùng khi muốn làm sạch hoàn toàn
 ```
 
-Các giá trị trong `.env` phải tuân theo vài quy tắc. Mỗi `*_SERVICE_DB_USERNAME` và `DB_USERNAME` chỉ được dài tối đa 63 byte. Thường thì 1 chữ cái có dấu chiếm 2 hoặc 3 byte (`é` 2, `ệ` 3). Username không được bắt đầu bằng `pg_`, và không được là `public` hay `none`: Postgres dành riêng các tên đó. Cả 6 username phải khác nhau; chữ hoa và chữ thường được phân biệt. `DB_USERNAME` còn không được chứa `"`, `'`, `$` hay `\`. Việc tạo các role từ những username này chỉ diễn ra khi image Postgres khởi tạo 1 volume mới, nên các thay đổi sau đó trong `.env` không ảnh hưởng tới những role đã tạo.
+Các giá trị trong `.env` phải tuân theo vài quy tắc:
+
+- Mỗi `*_SERVICE_DB_USERNAME` và `DB_USERNAME` chỉ được dài tối đa 63 byte. Thường thì 1 chữ cái có dấu chiếm 2 hoặc 3 byte (`é` 2, `ệ` 3).
+- Username không được bắt đầu bằng `pg_`, và không được là `public` hay `none` (tất cả đều viết thường): Postgres dành riêng các tên đó.
+- Cả 6 username phải khác nhau; chữ hoa và chữ thường được phân biệt.
+- `DB_USERNAME` còn không được chứa `"`, `'`, `$` hay `\`.
+
+Việc tạo các role từ những username này chỉ diễn ra khi image Postgres khởi tạo 1 volume mới, nên các thay đổi sau đó trong `.env` không ảnh hưởng tới những role đã tạo.
 
 Với 1 giá trị không đặt trong dấu nháy, hoặc đặt trong nháy kép, Compose thay `$name` bằng giá trị của biến cùng tên, hoặc bằng chuỗi rỗng nếu biến đó chưa được đặt. Để giữ dấu `$`, hãy viết mỗi `$` thành `$$`, hoặc đặt cả giá trị trong nháy đơn để nó được giữ đúng như đã viết. Đừng làm cả hai: trong nháy đơn, `$$` vẫn là `$$`. Nếu bản thân giá trị có chứa cả ký tự `$` lẫn ký tự `'` (vd `it's$abc`), hãy viết mỗi `$` thành `$$` và đừng đặt giá trị trong dấu nháy đơn (vd `it's$$abc` hoặc `"it's$$abc"`).
 
