@@ -124,7 +124,8 @@ major_minor() {
 # - k8s/data-layer/postgres-cluster.yaml's imageName: the same full version;
 # - both testsupport/ContainerImages classes: the same digest;
 # - the two postgres<major>-data volume names in docker-compose.yml: its major version;
-# - README.md's sentences that name the current postgres<major>-data volume: its major version;
+# - README.md's sentences and docker volume rm commands that name the current
+#   postgres<major>-data volume: its major version;
 # - the runbook's English and Vietnamese imageName bullets: its major version.
 check_postgres_version() {
   local c=postgres-version v d ref major i file
@@ -132,18 +133,14 @@ check_postgres_version() {
   readme_labels=(
     "the volume name in the English docker compose down comment"
     "the volume name in the English \"named after the server's major version\" sentence"
-    "the volume name in the English docker compose down -v sentence"
     "the volume name in the Vietnamese docker compose down comment"
     "the volume name in the Vietnamese \"named after the server's major version\" sentence"
-    "the volume name in the Vietnamese docker compose down -v sentence"
   )
   readme_res=(
     "Postgres volume \\(postgres([0-9]+)-data\\)"
     "major version \\(${b}postgres([0-9]+)-data${b}\\)"
-    "removes ${b}<project>_postgres([0-9]+)-data${b}, which the current"
     "volume Postgres \\(postgres([0-9]+)-data\\)"
     "major version của server \\(${b}postgres([0-9]+)-data${b}\\)"
-    "xoá ${b}<project>_postgres([0-9]+)-data${b}, volume mà ${b}docker-compose\\.yml${b} hiện tại"
   )
   extract $c "$compose" "the postgres image" "^$S+image:$S*postgres:([0-9][0-9.]*)@sha256:($D)\$" 1 || return 0
   v=${ex_cap1[0]}
@@ -171,6 +168,11 @@ check_postgres_version() {
       compare $c "$readme" "${ex_line[0]}" "postgres${ex_cap1[0]}-data" "postgres$major-data" "$ref"
     fi
   done
+  if extract $c "$readme" "the docker volume rm command for the current volume" 'docker volume rm "\$\{new_project:\?\}_postgres([0-9]+)-data"' 2; then
+    for i in "${!ex_line[@]}"; do
+      compare $c "$readme" "${ex_line[$i]}" "postgres${ex_cap1[$i]}-data" "postgres$major-data" "$ref"
+    done
+  fi
   if extract $c "$runbook" "the Postgres version of the English imageName bullet" "${b}imageName${b} pins the Postgres image \\(([0-9][0-9.]*), " 1; then
     compare $c "$runbook" "${ex_line[0]}" "${ex_cap1[0]}" "$major" "$ref"
   fi

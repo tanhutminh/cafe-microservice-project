@@ -399,25 +399,117 @@ Each backend service runs with the same memory limit (`mem_limit`, 512 MiB) and 
 
 ### Moving to a new Postgres major version
 
-The Postgres volume is named after the server's major version (`postgres18-data`): the image's entrypoint won't initialize a new major version on a volume that holds another version's data, so a new major version comes with a new volume name. `docker compose up -d` then starts on a new, empty volume and leaves the previous one in place. For Postgres 16 that volume is `<project>_postgres-data`, where `<project>` is the Compose project name: by default, the name of the folder you cloned into (e.g. `cafe_postgres-data`; `docker volume ls` lists it). On the new volume Flyway recreates every schema and the services' seeders recreate the default admin account (see above), the sample menu, its ingredients and recipes, and the dining tables, so only orders and your own edits are lost. `docker volume rm <project>_postgres-data` removes the previous volume once no container uses it, with `<project>` taken from the checkout that ran the old version. In the same checkout, `docker compose up -d` has already replaced the old Postgres container; if `docker volume rm` reports that the volume is in use, the old checkout's Postgres container still uses it: run `docker compose down` in that checkout first. If you copy the old data to the new volume (the steps below), don't remove the old volume until the app, running on the new version, shows your orders and your own edits: until then, the old volume is your fallback if the copy went wrong.
+The Postgres volume is named after the server's major version (`postgres18-data`): the image's entrypoint won't initialize a new major version on a volume that holds another version's data, so a new major version comes with a new volume name. `docker compose up -d` then starts on a new, empty volume and leaves the old one in place. For Postgres 16 that volume is `<project>_postgres-data` (e.g. `cafe_postgres-data`; `docker volume ls` lists it). `<project>` is the Compose project name: by default, the name of the folder you cloned into, in lowercase and with only its letters a–z, digits, `-` and `_`. Checkouts in folders with the same name have the same project name, so they share their volumes.
 
-To keep the old data instead, copy it to the new volume before the backend services start on it. Run the steps in Git Bash: PowerShell has no `<` input redirection, and Windows PowerShell's `>` would re-encode the dump.
+**To start without the old data**, run `docker compose -p <project> down` with the old version's project name. Run it in your home folder: Compose finds no `docker-compose.yml` there, so it goes by the project name alone. This removes the old version's containers, which frees its ports and its volume. Then run `docker compose up -d --build` in the checkout for the new version. Flyway recreates every schema, and the services' seeders recreate the default admin account (see above), the sample menu, its ingredients and recipes, and the dining tables, so only orders and your own edits are lost. To remove the old volume afterwards, pass its name to `docker volume rm`, e.g. `docker volume rm cafe_postgres-data`.
 
-Step 1 needs a checkout whose files are still on the old version. `git pull` and `git switch` don't touch running containers, so a checkout can already be on the new version while its old Postgres still runs, e.g. if you're reading this section after a `git pull`. In that case, first run `docker compose down -v` there, while the checkout is still on the new version. It removes `<project>_postgres18-data`, which the current `docker-compose.yml` declares, along with anything the new version has already written to it, but not `<project>_postgres-data`, which only the old version declares; run after moving the checkout back, it would remove the old data instead. Run there, it also removes the Kafka volume, `<project>_kafka-data`. The old version's README doesn't have this section; once the checkout is back, `git show '@{-1}:README.md'` still prints this one. Then move the checkout back: `git switch --detach ORIG_HEAD` right after a `git pull`, or `git switch -` right after a `git switch`.
+**To keep the old data**, copy it from the Postgres 16 volume to the new one with the steps below. They run Postgres 16 once more in a container of its own, so it doesn't matter whether your checkout is already on the new version. Run them in Git Bash: PowerShell has no `<` input redirection, and Windows PowerShell's `>` would re-encode the dump.
 
-If the new version runs in a different checkout, the old one is still on the old version: run only the `docker compose down -v`, in the new checkout, not the old one. Copy the old checkout's `.env` into the new checkout before you run it.
+First set these variables to your own values:
 
-1. In the checkout that's still on the old version, run `docker compose down`, then `docker compose up -d --wait postgres`, which waits until Postgres is healthy and fails if it turns unhealthy.
-2. Dump the data there: `docker compose exec -T postgres sh -c 'pg_dumpall -U "$POSTGRES_USER"' > ~/cafe-dump.sql`. Then `grep -q 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql && echo complete` should print `complete`: `pg_dumpall` writes that line only after it has dumped every database. If it prints nothing, the dump failed or stopped early (e.g. it ran in the wrong folder, which still leaves an empty file): dump again. Next, `grep -m1 'Dumped from database version' ~/cafe-dump.sql` should print the version you're moving from (e.g. `-- Dumped from database version 16.14 …` when moving from Postgres 16). If it prints the new version, step 1 ran on the new version: do what the two paragraphs just before step 1 say, then start again from step 1.
-3. Run `docker compose down` there, so its Postgres frees port 5432.
-4. Go to the new version: to reuse the same checkout, move it to the new version only now (`git pull` or `git switch`, or `git switch -` if you moved it back above); otherwise, `cd` into the new checkout and copy the old checkout's `.env` into it (see below). Start only Postgres there: `docker compose up -d --wait postgres`. Then `docker compose exec -T postgres postgres --version` should print the new version; if it prints the old one, this checkout is still on the old version: run `docker compose down` (not `down -v`) and redo this step.
-5. Restore the dump: `docker compose exec -T postgres sh -c 'psql -q -o /dev/null -U "$POSTGRES_USER" -d postgres' < ~/cafe-dump.sql`, which prints only errors (see below).
-6. Start the rest: `docker compose up -d`.
-7. Delete the dump: `rm ~/cafe-dump.sql`. Besides the data, it holds the database roles' password hashes.
+```bash
+old_project=cafe     # the old volume's name in `docker volume ls`, without _postgres-data
+old_user='postgres'  # DB_USERNAME in the .env that Postgres 16 ran with
+```
 
-Only Postgres runs during the dump and the restore, so no service writes to the data meanwhile. The dump goes to your home folder, outside both checkouts, so the restore finds it even when the new checkout is in a different folder. A different checkout needs the old `.env` because the restore brings back the old roles, with their old passwords, as the owners of their databases and tables, so the services have to log in with the old usernames and passwords. In the same checkout, the dump has to come before `git pull` or `git switch`: afterwards, `docker compose up -d --wait postgres` there starts the new version, on its new, empty volume (step 2's version check catches this). The restore reports "already exists" for the superuser role and the database named after it, which the image's entrypoint created, and for the roles and databases the init script created; those errors are expected.
+If that `.env` is gone, the old Postgres container may still hold its values. Read them now, because step 1 removes the container. If you correct `old_project` later, read them again before you repeat step 1:
 
-Any other errors mean the restore didn't go cleanly, so part of the old data may be missing. For example, `relation "…" already exists` means the new volume already held tables: a service had started on it, or the dump had already been restored there. To redo the restore on an empty volume, run `docker compose down -v` in the checkout where step 4's version check printed the new version, then run only step 4's `docker compose up -d --wait postgres` and repeat step 5.
+```bash
+docker inspect "${old_project:?}-postgres-1" --format '{{range .Config.Env}}{{println .}}{{end}}'
+```
+
+- If the output contains `PG_MAJOR=16`, set `old_user` to its `POSTGRES_USER` value, and note all the usernames and passwords for step 5. In `.env`, `POSTGRES_USER` is called `DB_USERNAME` and `POSTGRES_PASSWORD` is called `DB_PASSWORD`; the others have the same names.
+- If it shows an error or another `PG_MAJOR`, use the values in `.env.example`, for `old_user` too.
+
+1. Stop the old version. In your home folder Compose finds no `docker-compose.yml`, so it goes by the project name alone, which works even if the old checkout is gone:
+
+   ```bash
+   cd ~
+   docker compose -p "${old_project:?}" down
+   docker volume inspect "${old_project:?}_postgres-data"
+   docker ps -a --filter "volume=${old_project:?}_postgres-data"
+   ```
+
+   - A `No resource found to remove` warning is fine.
+   - `docker volume inspect` must describe the old volume. If it reports `no such volume`, correct `old_project` and repeat this step.
+   - `docker ps` must list no container: two Postgres servers on one volume can corrupt its data. If it lists one, stop and remove that container before step 2.
+2. Start Postgres 16 on the old volume, wait until it accepts connections, and count the orders:
+
+   ```bash
+   docker run -d --name cafe-pg-old --network none -v "${old_project:?}_postgres-data:/var/lib/postgresql/data" postgres:16
+   for i in {1..60}; do docker exec cafe-pg-old pg_isready -q -U "${old_user:?}" && break; sleep 1; done
+   docker exec cafe-pg-old psql -U "${old_user:?}" -d order_db -Atc 'SELECT count(*) FROM orders'
+   ```
+
+   Note the number for step 6. A `collation version mismatch` warning, here or in step 3, is harmless: the restore rebuilds every index.
+
+   If you get an error, note what it says. If it says that the container is not running, `docker logs cafe-pg-old` shows why. After an error, or a number that can't be right, remove the container with `docker rm -f cafe-pg-old` and follow the case that matches:
+
+   - `role "…" does not exist`: correct `old_user` and repeat this step.
+   - `database "order_db" does not exist`, or a number that can't be right: the volume belongs to another project. Correct `old_project` and start again from step 1.
+   - `superuser password is not specified` (in the logs): the volume is empty, so it isn't the one that holds your data. Correct `old_project` and start again from step 1. Don't set a password: Postgres would then create a new, empty database.
+3. Dump the data:
+
+   ```bash
+   docker exec cafe-pg-old pg_dumpall -U "${old_user:?}" > ~/cafe-dump.sql
+   grep 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql
+   ```
+
+   `grep` must print that line, which `pg_dumpall` writes only after it has dumped every database. If it prints nothing, resolve the error that `pg_dumpall` printed, then dump again.
+4. Stop and remove the container, which leaves the old volume in place:
+
+   ```bash
+   docker stop cafe-pg-old
+   docker rm cafe-pg-old
+   ```
+5. Start only Postgres on the new version, on an empty volume. Don't start the backend services before step 7: Flyway would create the tables that the restore brings back, and the restore would report errors.
+
+   `cd` into the checkout for the new version:
+
+   - If you have one checkout, move it to the new version now with `git pull` or `git switch`, unless it's already there.
+   - If you have two, copy the old checkout's `.env` into the new one.
+
+   `.env` must hold the old database usernames and passwords, because the restore brings back the old roles with their old passwords. Then check the checkout's Postgres version:
+
+   ```bash
+   docker compose config | grep 'image: postgres:'
+   ```
+
+   If it prints `postgres:16`, don't go on: `cd` into the right checkout, or move this one to the new version.
+
+   **`docker volume rm` below deletes everything entered on the new version so far**, including data entered through another checkout in a folder with the same name. The first command reads this checkout's project name.
+
+   ```bash
+   new_project=$(docker compose config | sed -n 's/^name: //p')
+   docker compose down
+   docker volume rm "${new_project:?}_postgres18-data" "${new_project:?}_kafka-data"
+   docker compose up -d --wait postgres
+   ```
+
+   A `no such volume` error is fine. The Kafka volume goes too because its messages belong to the deleted data. `docker compose up` must print a `Volume … Created` line. If it doesn't, `docker volume rm` reported that the volume is in use, with the ID of the container that uses it: stop and remove that container, then repeat this step.
+6. Restore the dump and count the orders again:
+
+   ```bash
+   docker compose exec -T postgres sh -c 'psql -q -o /dev/null -U "$POSTGRES_USER" -d postgres' < ~/cafe-dump.sql
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d order_db -Atc "SELECT count(*) FROM orders"'
+   ```
+
+   `role "…" already exists` and `database "…" already exists` errors are expected: the Postgres image and the init script created those roles and databases on the new volume. If you see any other error, or the number differs from step 2's, repeat from step 5.
+7. Start the backend with `docker compose up -d --build` and the frontend as in [Running locally](#running-locally), then check your orders and your own edits in the app before anyone enters new ones.
+
+   - If a service's log shows `password authentication failed` or `permission denied for database`, `.env` doesn't hold the old usernames and passwords: correct it, then run `docker compose up -d`.
+   - If the app works but shows different data from what you expected, `old_project` named another checkout's volume: correct it and start again from step 1.
+8. Once the app shows your data, delete the dump and the old volume. The dump also holds the roles' password hashes, and the old volume was your fallback until now.
+
+   ```bash
+   rm ~/cafe-dump.sql
+   docker volume rm "${old_project:?}_postgres-data"
+   ```
+
+If you stop or your terminal closes, set the variables again. Then:
+
+- If you stopped before step 7, run `docker rm -f cafe-pg-old` and start again from step 1.
+- If you stopped at step 7 or later, `cd` into the checkout for the new version and carry on from where you stopped. Don't go back to step 1 once new orders have been entered: step 5 would delete them.
 
 ## Testing
 
@@ -520,7 +612,7 @@ On a Windows checkout with `core.autocrlf=true`, Git writes working copies with 
 
     Fix: follow each case below that matches, then rerun the command that failed:
 
-    - If `.env` is missing, run `cp .env.example .env`. If you're moving to a new Postgres major version in a different checkout, copy the old checkout's `.env` instead (step 4 of [Moving to a new Postgres major version](#moving-to-a-new-postgres-major-version)).
+    - If `.env` is missing, run `cp .env.example .env`. If you're moving to a new Postgres major version in a different checkout, copy the old checkout's `.env` instead (step 5 of [Moving to a new Postgres major version](#moving-to-a-new-postgres-major-version)).
     - If `.env` doesn't set the variable or sets it empty, copy the variable from `.env.example`. For a JWT key, copy both keys and all their lines: the gateway's public key must match auth-service's private key.
     - If the empty value comes from your shell, unset it there (e.g. `unset DB_PASSWORD`).
     - If you created `.env` or filled in a value while a Postgres volume already exists, set the database usernames and passwords to the ones the volume already holds. These are usually the values in `.env.example`. The volume keeps its roles and passwords whatever `.env` says. For a service whose username or password differs, see **A service keeps restarting with `password authentication failed`** below. The next entry shows what a changed `DB_USERNAME` does. If you don't know the old values and don't need the data, run `docker compose down -v`, then `docker compose up -d`: a new Postgres volume gets its roles from `.env`. `down -v` wipes the Kafka volume too.
@@ -539,11 +631,9 @@ On a Windows checkout with `core.autocrlf=true`, Git writes working copies with 
 
     Cause: `docker/postgres-init/init-db.sh` failed on a new Postgres volume. The script creates each service's role and database and stops at the first error. It fails, for example, when two `*_SERVICE_DB_USERNAME` values are the same, or one equals `DB_USERNAME`: the logs then show `role "<name>" already exists`. Letter case counts: `Auth` and `auth` are two different roles. The script also fails, naming the variable, when a `*_SERVICE_DB_USERNAME` is too long or reserved (see the `.env` rules in [Running locally](#running-locally)). The script's error makes the container exit. When the restart policy starts it again, the volume is no longer new, so the image doesn't run the script again: the databases the script hadn't created yet stay missing. The healthcheck connects to `report_db`, the last one, so it keeps failing.
 
-    Fix: only do this if the Postgres volume held no data before the first start that failed (otherwise, see the last case). The script's error usually comes from a wrong value in `.env`: correct it there. If the logs no longer show the error, check the usernames in `.env` against the rules in [Running locally](#running-locally). If the error says `No space left on device`, Docker's disk is full: free up disk space (see **Docker build cache eating disk space** above). Then run `docker compose down -v` and `docker compose up -d` (if you're moving to a new major version, read the last paragraph of this Fix first).
+    Fix: only do this if the Postgres volume held no data before the first start that failed (otherwise, see the last case). The script's error usually comes from a wrong value in `.env`: correct it there. If the logs no longer show the error, check the usernames in `.env` against the rules in [Running locally](#running-locally). If the error says `No space left on device`, Docker's disk is full: free up disk space (see **Docker build cache eating disk space** above). Then, if this happened at step 5 of [Moving to a new Postgres major version](#moving-to-a-new-postgres-major-version), repeat that step. Otherwise, run `docker compose down -v` and `docker compose up -d`.
 
     `down -v` wipes the Postgres volume, which holds only what the failed starts created. It wipes the Kafka volume too.
-
-    While moving to a new major version ([Moving to a new Postgres major version](#moving-to-a-new-postgres-major-version)), don't run `docker compose up -d` after `down -v`: if this happened at step 4, run only that step's `docker compose up -d --wait postgres` and carry on from step 5; if it happened at step 1, that checkout is on the new version, so do what the two paragraphs just before step 1 say and start again from step 1.
   - Anything else in the logs, or a Postgres volume that already held data before the first start that failed: don't run `docker compose down -v`, since the Postgres volume may hold data you need.
 - **A service keeps restarting with `password authentication failed`** — Postgres itself stays healthy, so `docker compose up -d` reports no error.
   - Error details: `docker compose logs <service>` shows `password authentication failed for user "<name>"`, where `<name>` is that service's `*_SERVICE_DB_USERNAME` from `.env`.
@@ -975,25 +1065,117 @@ Mỗi service backend chạy với cùng memory limit (`mem_limit`, 512 MiB) và
 
 ### Chuyển sang 1 major version mới của Postgres
 
-Volume Postgres được đặt tên theo major version của server (`postgres18-data`): entrypoint của image không khởi tạo 1 major version mới trên volume đang chứa data của version khác, nên 1 major version mới đi kèm 1 tên volume mới. Khi đó `docker compose up -d` bắt đầu với 1 volume mới, trống, và để nguyên volume trước đó. Với Postgres 16, volume đó là `<project>_postgres-data`, trong đó `<project>` là tên project của Compose: mặc định là tên thư mục bạn clone vào (vd `cafe_postgres-data`; `docker volume ls` liệt kê nó). Trên volume mới, Flyway tạo lại mọi schema và các seeder của các service tạo lại tài khoản admin mặc định (xem phần bên trên), menu mẫu, nguyên liệu và công thức của nó, và các bàn, nên chỉ mất các đơn hàng và những gì bạn tự sửa. `docker volume rm <project>_postgres-data` xoá volume trước đó khi không còn container nào dùng nó, với `<project>` lấy từ bản checkout đã chạy version cũ. Trong cùng 1 bản checkout, `docker compose up -d` đã thay container Postgres cũ rồi; nếu `docker volume rm` báo volume đang được dùng (in use), thì container Postgres của bản checkout cũ vẫn đang dùng nó: hãy chạy `docker compose down` ở bản checkout đó trước. Nếu bạn chép data cũ sang volume mới (các bước bên dưới), đừng xoá volume cũ cho tới khi app, chạy trên version mới, đã hiện đủ các đơn hàng và những gì bạn tự sửa: cho tới lúc đó, volume cũ vẫn là bản dự phòng nếu bước chép bị lỗi.
+Volume Postgres được đặt tên theo major version của server (`postgres18-data`): entrypoint của image không khởi tạo 1 major version mới trên volume đang chứa data của version khác, nên 1 major version mới đi kèm 1 tên volume mới. Khi đó `docker compose up -d` bắt đầu với 1 volume mới, trống, và để nguyên volume cũ. Với Postgres 16, volume cũ là `<project>_postgres-data` (vd `cafe_postgres-data`; `docker volume ls` liệt kê nó). `<project>` là tên project của Compose: mặc định là tên thư mục bạn clone vào, viết thường và chỉ giữ lại các chữ cái a–z, chữ số, `-` và `_`. Các bản checkout nằm trong những thư mục cùng tên thì có cùng tên project, nên dùng chung volume.
 
-Nếu muốn giữ data cũ, hãy chép nó sang volume mới trước khi các service backend chạy trên volume đó. Chạy các bước này trong Git Bash: PowerShell không có phép chuyển hướng input `<`, và `>` của Windows PowerShell sẽ mã hoá lại bản dump.
+**Nếu không cần data cũ**, hãy chạy `docker compose -p <project> down` với tên project của version cũ. Chạy lệnh này trong thư mục home: ở đó Compose không tìm thấy `docker-compose.yml` nào, nên chỉ dựa vào tên project. Lệnh này xoá các container của version cũ, nhờ đó giải phóng các cổng và volume của nó. Sau đó chạy `docker compose up -d --build` trong bản checkout dùng cho version mới. Flyway tạo lại mọi schema, và các seeder của các service tạo lại tài khoản admin mặc định (xem phần bên trên), menu mẫu, nguyên liệu và công thức của nó, và các bàn, nên chỉ mất các đơn hàng và những gì bạn tự sửa. Để xoá volume cũ sau đó, hãy truyền tên của nó cho `docker volume rm`, vd `docker volume rm cafe_postgres-data`.
 
-Bước 1 cần 1 bản checkout mà các file vẫn còn ở version cũ. `git pull` và `git switch` không đụng tới các container đang chạy, nên 1 bản checkout có thể đã ở version mới trong khi Postgres cũ của nó vẫn chạy, vd nếu bạn đọc mục này sau 1 lần `git pull`. Khi đó, trước hết hãy chạy `docker compose down -v` ở đó, trong lúc bản checkout vẫn còn ở version mới. Lệnh này xoá `<project>_postgres18-data`, volume mà `docker-compose.yml` hiện tại khai báo, cùng mọi thứ version mới đã kịp ghi vào volume này, nhưng không xoá `<project>_postgres-data`, volume mà chỉ version cũ khai báo; nếu chạy sau khi đã đưa bản checkout về version cũ, thì lệnh này lại xoá data cũ. Chạy ở đó, lệnh này cũng xoá volume Kafka, `<project>_kafka-data`. README của version cũ không có mục này; khi bản checkout đã về version cũ, `git show '@{-1}:README.md'` vẫn in ra README này. Sau đó hãy đưa bản checkout về version cũ: `git switch --detach ORIG_HEAD` ngay sau 1 lần `git pull`, hoặc `git switch -` ngay sau 1 lần `git switch`.
+**Nếu muốn giữ data cũ**, hãy chép nó từ volume Postgres 16 sang volume mới theo các bước bên dưới. Các bước này chạy Postgres 16 thêm 1 lần nữa trong 1 container riêng, nên bản checkout của bạn đã ở version mới hay chưa đều được. Chạy các bước này trong Git Bash: PowerShell không có phép chuyển hướng input `<`, và `>` của Windows PowerShell sẽ mã hoá lại bản dump.
 
-Nếu version mới chạy ở 1 bản checkout khác, thì bản checkout cũ vẫn ở version cũ: chỉ cần chạy `docker compose down -v`, trong bản checkout mới, không phải bản cũ. Hãy chép `.env` của bản checkout cũ sang bản checkout mới trước khi chạy lệnh đó.
+Trước hết, hãy đặt các biến sau theo giá trị của bạn:
 
-1. Trên bản checkout vẫn còn ở version cũ, chạy `docker compose down`, rồi `docker compose up -d --wait postgres`, lệnh này chờ tới khi Postgres healthy, và báo lỗi nếu nó chuyển sang unhealthy.
-2. Dump data ở đó: `docker compose exec -T postgres sh -c 'pg_dumpall -U "$POSTGRES_USER"' > ~/cafe-dump.sql`. Sau đó `grep -q 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql && echo complete` phải in ra `complete`: `pg_dumpall` chỉ ghi dòng đó sau khi đã dump xong mọi database. Nếu nó không in gì, lệnh dump đã lỗi hoặc dừng giữa chừng (vd nó chạy sai thư mục, vẫn để lại 1 file rỗng): hãy dump lại. Tiếp theo, `grep -m1 'Dumped from database version' ~/cafe-dump.sql` phải in ra version Postgres cũ (vd `-- Dumped from database version 16.14 …` khi chuyển từ Postgres 16). Nếu nó in ra version mới, thì bước 1 đã chạy trên version mới: hãy làm theo 2 đoạn ngay trước bước 1, rồi làm lại từ bước 1.
-3. Chạy `docker compose down` ở đó, để Postgres của nó giải phóng cổng 5432.
-4. Chuyển sang version mới: nếu dùng lại cùng 1 bản checkout, chỉ tới lúc này mới đưa nó lên version mới (`git pull` hoặc `git switch`, hoặc `git switch -` nếu bạn đã đưa nó về ở trên); nếu không, `cd` vào bản checkout mới và chép `.env` của bản checkout cũ sang đó (xem bên dưới). Chỉ bật Postgres ở đó: `docker compose up -d --wait postgres`. Sau đó `docker compose exec -T postgres postgres --version` phải in ra version mới; nếu nó in ra version cũ, thì bản checkout này vẫn còn ở version cũ: hãy chạy `docker compose down` (không phải `down -v`) rồi làm lại bước này.
-5. Restore bản dump: `docker compose exec -T postgres sh -c 'psql -q -o /dev/null -U "$POSTGRES_USER" -d postgres' < ~/cafe-dump.sql`, lệnh này chỉ in ra các lỗi (xem bên dưới).
-6. Bật phần còn lại: `docker compose up -d`.
-7. Xoá bản dump: `rm ~/cafe-dump.sql`. Ngoài data, nó còn chứa password hash của các role database.
+```bash
+old_project=cafe     # tên volume cũ trong `docker volume ls`, bỏ phần _postgres-data
+old_user='postgres'  # DB_USERNAME trong .env mà Postgres 16 đã dùng
+```
 
-Trong lúc dump và restore chỉ có Postgres chạy, nên không service nào ghi vào data. Bản dump nằm trong thư mục home của bạn, ngoài cả 2 bản checkout, nên bước restore vẫn tìm thấy nó cả khi bản checkout mới nằm ở 1 thư mục khác. 1 bản checkout khác cần `.env` cũ vì bước restore khôi phục các role cũ, cùng password cũ của chúng, làm owner của các database và bảng, nên các service phải đăng nhập bằng username và password cũ. Trong cùng 1 bản checkout, phải dump trước khi chạy `git pull` hoặc `git switch`: sau lệnh đó, `docker compose up -d --wait postgres` ở đó sẽ chạy version mới, trên volume mới, trống của nó (kiểm tra version ở bước 2 sẽ phát hiện chuyện này). Lúc restore sẽ báo "already exists" cho role superuser và database mang tên nó, do entrypoint của image tạo, và cho các role và database mà init script đã tạo; các lỗi đó là bình thường.
+Nếu không còn file `.env` đó, container Postgres cũ có thể vẫn giữ các giá trị từng có trong file. Hãy đọc chúng ngay bây giờ, vì bước 1 xoá container này. Nếu sau này bạn sửa `old_project`, hãy đọc lại chúng trước khi làm lại bước 1:
 
-Nếu có bất kỳ lỗi nào khác, nghĩa là lần restore đó không suôn sẻ, nên có thể thiếu 1 phần data cũ. Chẳng hạn, `relation "…" already exists` nghĩa là volume mới đã có sẵn bảng từ trước: 1 service đã khởi động trên volume đó, hoặc bản dump đã được restore vào đó rồi. Để restore lại trên 1 volume trống, hãy chạy `docker compose down -v` trong bản checkout mà lệnh kiểm tra version ở bước 4 đã in ra version mới, rồi chỉ chạy `docker compose up -d --wait postgres` của bước 4 và làm lại bước 5.
+```bash
+docker inspect "${old_project:?}-postgres-1" --format '{{range .Config.Env}}{{println .}}{{end}}'
+```
+
+- Nếu output có `PG_MAJOR=16`, hãy đặt `old_user` theo giá trị `POSTGRES_USER` trong đó, và ghi lại mọi username và password để dùng ở bước 5. Trong `.env`, `POSTGRES_USER` có tên là `DB_USERNAME` và `POSTGRES_PASSWORD` có tên là `DB_PASSWORD`; các biến còn lại giữ nguyên tên.
+- Nếu lệnh báo lỗi hoặc in ra 1 `PG_MAJOR` khác, hãy dùng các giá trị trong `.env.example`, kể cả cho `old_user`.
+
+1. Dừng version cũ. Trong thư mục home, Compose không tìm thấy `docker-compose.yml` nào nên chỉ dựa vào tên project; cách này dùng được cả khi không còn bản checkout cũ:
+
+   ```bash
+   cd ~
+   docker compose -p "${old_project:?}" down
+   docker volume inspect "${old_project:?}_postgres-data"
+   docker ps -a --filter "volume=${old_project:?}_postgres-data"
+   ```
+
+   - Cảnh báo `No resource found to remove` là bình thường.
+   - `docker volume inspect` phải in ra thông tin của volume cũ. Nếu nó báo `no such volume`, hãy sửa `old_project` rồi làm lại bước này.
+   - `docker ps` không được liệt kê container nào: 2 server Postgres chạy trên cùng 1 volume có thể làm hỏng data. Nếu nó liệt kê 1 container, hãy dừng và xoá container đó trước khi sang bước 2.
+2. Chạy Postgres 16 trên volume cũ, chờ tới khi nó nhận kết nối, rồi đếm số đơn hàng:
+
+   ```bash
+   docker run -d --name cafe-pg-old --network none -v "${old_project:?}_postgres-data:/var/lib/postgresql/data" postgres:16
+   for i in {1..60}; do docker exec cafe-pg-old pg_isready -q -U "${old_user:?}" && break; sleep 1; done
+   docker exec cafe-pg-old psql -U "${old_user:?}" -d order_db -Atc 'SELECT count(*) FROM orders'
+   ```
+
+   Hãy ghi lại con số này để dùng ở bước 6. Cảnh báo `collation version mismatch`, ở bước này hay bước 3, đều vô hại: bước restore sẽ tạo lại mọi index.
+
+   Nếu gặp lỗi, hãy ghi lại nội dung lỗi. Nếu lỗi báo container không chạy (is not running), `docker logs cafe-pg-old` cho biết lý do. Dù gặp lỗi hay thấy 1 con số rõ ràng là sai, hãy xoá container bằng `docker rm -f cafe-pg-old` rồi làm theo trường hợp khớp dưới đây:
+
+   - `role "…" does not exist`: sửa `old_user` rồi làm lại bước này.
+   - `database "order_db" does not exist`, hoặc 1 con số rõ ràng là sai: volume này thuộc về 1 project khác. Hãy sửa `old_project` rồi làm lại từ bước 1.
+   - `superuser password is not specified` (trong log): volume này trống, nên không phải là volume chứa data của bạn. Hãy sửa `old_project` rồi làm lại từ bước 1. Đừng đặt password: nếu đặt, Postgres sẽ tạo 1 database trống mới.
+3. Dump data:
+
+   ```bash
+   docker exec cafe-pg-old pg_dumpall -U "${old_user:?}" > ~/cafe-dump.sql
+   grep 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql
+   ```
+
+   `PostgreSQL database cluster dump complete` phải được in ra trên console sau khi đã dump xong trên mọi database. Nếu `grep` không in được gì, hãy xử lý lỗi mà `pg_dumpall` đã in ra, rồi dump lại.
+4. Dừng và xoá container; volume cũ vẫn được giữ nguyên:
+
+   ```bash
+   docker stop cafe-pg-old
+   docker rm cafe-pg-old
+   ```
+5. Chỉ bật Postgres ở version mới, trên 1 volume trống. Đừng bật các service backend trước bước 7: nếu bật sớm hơn, Flyway sẽ tạo trước các bảng mà bước restore khôi phục, khiến bước restore báo lỗi.
+
+   `cd` vào bản checkout dùng cho version mới:
+
+   - Nếu bạn có 1 bản checkout, hãy đưa nó lên version mới ngay lúc này bằng `git pull` hoặc `git switch`, trừ khi nó đã ở version mới.
+   - Nếu bạn có 2 bản, hãy chép `.env` của bản checkout cũ sang bản mới.
+
+   `.env` phải chứa các username và password database cũ, vì bước restore khôi phục các role cũ cùng password cũ của chúng. Sau đó kiểm tra version Postgres của bản checkout:
+
+   ```bash
+   docker compose config | grep 'image: postgres:'
+   ```
+
+   Nếu lệnh này in ra `postgres:16`, đừng làm tiếp: hãy `cd` vào đúng bản checkout, hoặc đưa bản này lên version mới.
+
+   **Lệnh `docker volume rm` bên dưới xoá mọi thứ đã nhập trên version mới cho tới lúc này**, kể cả data nhập qua 1 bản checkout khác nằm trong thư mục cùng tên. Lệnh đầu tiên đọc tên project của bản checkout này.
+
+   ```bash
+   new_project=$(docker compose config | sed -n 's/^name: //p')
+   docker compose down
+   docker volume rm "${new_project:?}_postgres18-data" "${new_project:?}_kafka-data"
+   docker compose up -d --wait postgres
+   ```
+
+   Lỗi `no such volume` là bình thường. Volume Kafka cũng bị xoá vì các message trong đó thuộc về phần data vừa bị xoá. `docker compose up` phải in ra 1 dòng `Volume … Created`. Nếu không có dòng này, tức là `docker volume rm` đã báo volume đang được dùng (in use), kèm ID của container đang dùng nó: hãy dừng và xoá container đó, rồi làm lại bước này.
+6. Restore bản dump rồi đếm lại số đơn hàng:
+
+   ```bash
+   docker compose exec -T postgres sh -c 'psql -q -o /dev/null -U "$POSTGRES_USER" -d postgres' < ~/cafe-dump.sql
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d order_db -Atc "SELECT count(*) FROM orders"'
+   ```
+
+   Các lỗi `role "…" already exists` và `database "…" already exists` là bình thường: image Postgres và init script đã tạo các role và database đó trên volume mới. Nếu gặp bất kỳ lỗi nào khác, hoặc con số khác với số ở bước 2, hãy làm lại từ bước 5.
+7. Bật backend bằng `docker compose up -d --build` và frontend như ở mục [Chạy ở local](#chạy-ở-local), rồi kiểm tra các đơn hàng và những gì bạn tự sửa trong app trước khi có ai nhập đơn hàng mới.
+
+   - Nếu log của 1 service báo `password authentication failed` hoặc `permission denied for database`, tức là `.env` không chứa các username và password cũ: hãy sửa lại `.env`, rồi chạy `docker compose up -d`.
+   - Nếu app chạy được nhưng hiện data không như bạn mong đợi, tức là `old_project` đã trỏ tới volume của 1 bản checkout khác: hãy sửa `old_project` rồi làm lại từ bước 1.
+8. Khi app đã hiện đúng data của bạn, hãy xoá bản dump và volume cũ. Bản dump còn chứa password hash của các role, và volume cũ là bản dự phòng của bạn cho tới lúc này.
+
+   ```bash
+   rm ~/cafe-dump.sql
+   docker volume rm "${old_project:?}_postgres-data"
+   ```
+
+Nếu bạn dừng giữa chừng hoặc terminal bị đóng, hãy đặt lại các biến. Sau đó:
+
+- Nếu bạn dừng trước bước 7, hãy chạy `docker rm -f cafe-pg-old` rồi làm lại từ bước 1.
+- Nếu bạn dừng ở bước 7 trở đi, hãy `cd` vào bản checkout dùng cho version mới và làm tiếp từ chỗ đã dừng. Đừng quay lại bước 1 khi đã có đơn hàng mới được nhập: bước 5 sẽ xoá chúng.
 
 ## Kiểm thử (Testing)
 
@@ -1096,7 +1278,7 @@ Trên bản checkout Windows có `core.autocrlf=true`, Git ghi working copy vớ
 
     Cách sửa: làm theo mọi trường hợp khớp dưới đây, rồi chạy lại lệnh vừa bị lỗi:
 
-    - Nếu chưa có `.env`, chạy `cp .env.example .env`. Nếu đang chuyển sang 1 major version mới của Postgres trong 1 bản checkout khác, hãy copy `.env` của bản checkout cũ sang, thay cho lệnh trên (bước 4 của [Chuyển sang 1 major version mới của Postgres](#chuyển-sang-1-major-version-mới-của-postgres)).
+    - Nếu chưa có `.env`, chạy `cp .env.example .env`. Nếu đang chuyển sang 1 major version mới của Postgres trong 1 bản checkout khác, hãy copy `.env` của bản checkout cũ sang, thay cho lệnh trên (bước 5 của [Chuyển sang 1 major version mới của Postgres](#chuyển-sang-1-major-version-mới-của-postgres)).
     - Nếu `.env` không đặt biến đó hoặc đặt nó rỗng, hãy copy biến đó từ `.env.example`. Với 1 JWT key, hãy copy cả 2 key và toàn bộ các dòng của chúng: public key của gateway phải khớp với private key của auth-service.
     - Nếu giá trị rỗng đến từ shell, hãy unset nó ở đó (vd `unset DB_PASSWORD`).
     - Nếu bạn vừa tạo `.env` hoặc điền 1 giá trị trong khi đã có sẵn 1 volume Postgres, hãy đặt các username và password database theo những giá trị volume đó đang giữ. Thường đó là các giá trị trong `.env.example`. Volume giữ nguyên role và password của nó, bất kể `.env` ghi gì. Với 1 service có username hoặc password không khớp với volume, xem **1 service cứ khởi động lại liên tục với `password authentication failed`** bên dưới. Mục ngay sau cho biết chuyện gì xảy ra khi `DB_USERNAME` bị đổi. Nếu bạn không biết các giá trị cũ và không cần data, hãy chạy `docker compose down -v`, rồi `docker compose up -d`: 1 volume Postgres mới sẽ lấy role từ `.env`. `down -v` cũng xoá volume Kafka.
@@ -1115,11 +1297,9 @@ Trên bản checkout Windows có `core.autocrlf=true`, Git ghi working copy vớ
 
     Nguyên nhân: `docker/postgres-init/init-db.sh` đã lỗi trên 1 volume Postgres mới. Script này tạo role và database cho từng service, và dừng ngay ở lỗi đầu tiên. Chẳng hạn, script lỗi khi 2 giá trị `*_SERVICE_DB_USERNAME` trùng nhau, hoặc 1 giá trị trùng `DB_USERNAME`: khi đó log báo `role "<name>" already exists`. Chữ hoa và chữ thường được phân biệt: `Auth` và `auth` là 2 role khác nhau. Script cũng lỗi, với thông báo nêu tên biến, khi 1 `*_SERVICE_DB_USERNAME` quá dài hoặc là tên dành riêng (xem các quy tắc cho `.env` ở [Chạy ở local](#chạy-ở-local)). Lỗi của script làm container thoát. Khi restart policy bật lại container, volume không còn mới nữa, nên image không chạy lại script: các database mà script chưa kịp tạo vẫn bị thiếu. Healthcheck kết nối tới `report_db`, database cuối cùng, nên nó cứ báo lỗi mãi.
 
-    Cách sửa: chỉ làm theo cách này khi volume Postgres chưa có data nào từ trước lần khởi động đầu tiên bị lỗi (nếu không, xem trường hợp cuối). Lỗi của script thường do 1 giá trị sai trong `.env`: hãy sửa giá trị đó. Nếu log không còn hiện lỗi này, hãy đối chiếu các username trong `.env` với các quy tắc ở [Chạy ở local](#chạy-ở-local). Nếu lỗi báo `No space left on device`, ổ đĩa của Docker đã đầy: hãy giải phóng dung lượng (xem **Docker build cache chiếm hết dung lượng ổ đĩa** ở trên). Sau đó chạy `docker compose down -v` và `docker compose up -d` (nếu đang chuyển sang 1 major version mới, hãy đọc đoạn cuối của phần Cách sửa này trước).
+    Cách sửa: chỉ làm theo cách này khi volume Postgres chưa có data nào từ trước lần khởi động đầu tiên bị lỗi (nếu không, xem trường hợp cuối). Lỗi của script thường do 1 giá trị sai trong `.env`: hãy sửa giá trị đó. Nếu log không còn hiện lỗi này, hãy đối chiếu các username trong `.env` với các quy tắc ở [Chạy ở local](#chạy-ở-local). Nếu lỗi báo `No space left on device`, ổ đĩa của Docker đã đầy: hãy giải phóng dung lượng (xem **Docker build cache chiếm hết dung lượng ổ đĩa** ở trên). Sau đó, nếu lỗi xảy ra ở bước 5 của [Chuyển sang 1 major version mới của Postgres](#chuyển-sang-1-major-version-mới-của-postgres), hãy làm lại bước đó. Nếu không, hãy chạy `docker compose down -v` và `docker compose up -d`.
 
     `down -v` xoá volume Postgres, vốn chỉ chứa những gì các lần khởi động lỗi đã tạo. Lệnh này cũng xoá volume Kafka.
-
-    Nếu đang chuyển sang 1 major version mới ([Chuyển sang 1 major version mới của Postgres](#chuyển-sang-1-major-version-mới-của-postgres)), đừng chạy `docker compose up -d` sau `down -v`: nếu lỗi xảy ra ở bước 4, chỉ chạy `docker compose up -d --wait postgres` của bước đó rồi làm tiếp từ bước 5; nếu lỗi xảy ra ở bước 1, thì bản checkout đó đang ở version mới, nên hãy làm theo 2 đoạn ngay trước bước 1 rồi làm lại từ bước 1.
   - Log báo điều khác, hoặc volume Postgres đã có sẵn data từ trước lần khởi động đầu tiên bị lỗi: đừng chạy `docker compose down -v`, vì volume Postgres có thể đang chứa data bạn cần.
 - **1 service cứ khởi động lại liên tục với `password authentication failed`** — bản thân Postgres vẫn healthy, nên `docker compose up -d` không báo lỗi gì.
   - Chi tiết lỗi: `docker compose logs <service>` báo `password authentication failed for user "<name>"`, với `<name>` là `*_SERVICE_DB_USERNAME` của service đó trong `.env`.

@@ -1212,8 +1212,11 @@ or line.
 
 ### Pinned images
 
-Every third-party container image in the repo's own files is pinned by digest. The digest follows
-a version tag in `backend/Dockerfile`'s Maven and JRE images, the four images in
+Every third-party container image in the repo's own files is pinned by digest, except the old
+Postgres image in `README.md`'s "Moving to a new Postgres major version". The steps there run it
+once, to read an old volume, and any minor version of the same major version can do that.
+
+The digest follows a version tag in `backend/Dockerfile`'s Maven and JRE images, the four images in
 `docker-compose.yml`, the chart's `initContainer.image`, CNPG's `imageName` and the workflow's
 shellcheck image. With both a tag and a digest, Docker and Kubernetes use the digest alone, so a
 tag changed without its digest still runs the old image. Each digest is the one the registry
@@ -3359,8 +3362,12 @@ dev nào khác đã được chấp nhận, bị chuyển sang file hoặc dòng
 
 ### Các image được pin
 
-Mọi image container của bên thứ ba khai báo trong repo đều được pin theo digest. Digest được ghi
-ngay sau 1 tag có ghi phiên bản ở các image sau: image Maven và image JRE trong
+Mọi image container của bên thứ ba khai báo trong repo đều được pin theo digest, trừ image Postgres
+cũ ở mục "Chuyển sang 1 major version mới của Postgres" của `README.md`. Các bước ở đó chỉ chạy
+image này 1 lần, để đọc 1 volume cũ, và mọi minor version của cùng major version đều làm được việc
+đó.
+
+Digest được ghi ngay sau 1 tag có ghi phiên bản ở các image sau: image Maven và image JRE trong
 `backend/Dockerfile`, 4 image trong `docker-compose.yml`, `initContainer.image` của chart,
 `imageName` của CNPG và image shellcheck của workflow. Khi có cả tag lẫn digest, Docker và
 Kubernetes chỉ dựa vào digest, nên nếu đổi tag mà quên đổi digest thì vẫn chạy image cũ. Mỗi

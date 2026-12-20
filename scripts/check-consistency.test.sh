@@ -119,6 +119,7 @@ escape() {
 pg_version=$(value_of "$compose" 's/^[[:space:]]+image:[[:space:]]*postgres:([0-9.]+)@sha256:[0-9a-f]+$/\1/p')
 pg_digest=$(value_of "$compose" 's/^[[:space:]]+image:[[:space:]]*postgres:[0-9.]+@sha256:([0-9a-f]+)$/\1/p')
 pg_major=${pg_version%%.*}
+volume_rm="docker volume rm \"\${new_project:?}_postgres$pg_major-data\""
 kafka_version=$(value_of "$compose" 's/^[[:space:]]+image:[[:space:]]*apache\/kafka:([0-9.]+)@sha256:[0-9a-f]+$/\1/p')
 kafka_digest=$(value_of "$compose" 's/^[[:space:]]+image:[[:space:]]*apache\/kafka:[0-9.]+@sha256:([0-9a-f]+)$/\1/p')
 kafka_minor=$(printf '%s' "$kafka_version" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
@@ -226,13 +227,13 @@ expect "every volume name on a compose line is counted" \
 fresh
 old_volume="postgres$((pg_major - 1))-data"
 mutate "$readme" "s/postgres$pg_major-data/$old_volume/g"
-expect "each README sentence that names the current volume must carry the Postgres major version" \
+expect "each README sentence or docker volume rm command that names the current volume must carry the Postgres major version" \
   "ERROR postgres-version: $readme:$(line_of "$readme" "Postgres volume (postgres$pg_major-data)"): found $old_volume, expected postgres$pg_major-data ($pg_ref)" \
   "ERROR postgres-version: $readme:$(line_of "$readme" "major version (${b}postgres$pg_major-data${b})"): found $old_volume, expected postgres$pg_major-data ($pg_ref)" \
-  "ERROR postgres-version: $readme:$(line_of "$readme" "removes ${b}<project>_postgres$pg_major-data${b}, which the current"): found $old_volume, expected postgres$pg_major-data ($pg_ref)" \
+  "ERROR postgres-version: $readme:$(grep -nF -- "$volume_rm" "$pristine/$readme" | sed -n 1p | cut -d: -f1): found $old_volume, expected postgres$pg_major-data ($pg_ref)" \
   "ERROR postgres-version: $readme:$(line_of "$readme" "volume Postgres (postgres$pg_major-data)"): found $old_volume, expected postgres$pg_major-data ($pg_ref)" \
   "ERROR postgres-version: $readme:$(line_of "$readme" "major version của server (${b}postgres$pg_major-data${b})"): found $old_volume, expected postgres$pg_major-data ($pg_ref)" \
-  "ERROR postgres-version: $readme:$(line_of "$readme" "xoá ${b}<project>_postgres$pg_major-data${b}, volume mà"): found $old_volume, expected postgres$pg_major-data ($pg_ref)"
+  "ERROR postgres-version: $readme:$(grep -nF -- "$volume_rm" "$pristine/$readme" | sed -n 2p | cut -d: -f1): found $old_volume, expected postgres$pg_major-data ($pg_ref)"
 
 fresh
 mutate "$readme" "\$a The previous version's volume is ${b}<project>_$old_volume${b}."
@@ -456,10 +457,9 @@ blank_cases=(
   "postgres-version|$compose|- postgres$pg_major-data:|a postgres<major>-data volume name|2|occurrence(s) of"
   "postgres-version|$readme|Postgres volume (postgres$pg_major-data)|the volume name in the English docker compose down comment|1"
   "postgres-version|$readme|major version (${b}postgres$pg_major-data${b})|the volume name in the English \"named after the server's major version\" sentence|1"
-  "postgres-version|$readme|removes ${b}<project>_postgres$pg_major-data${b}, which the current|the volume name in the English docker compose down -v sentence|1"
   "postgres-version|$readme|volume Postgres (postgres$pg_major-data)|the volume name in the Vietnamese docker compose down comment|1"
   "postgres-version|$readme|major version của server (${b}postgres$pg_major-data${b})|the volume name in the Vietnamese \"named after the server's major version\" sentence|1"
-  "postgres-version|$readme|xoá ${b}<project>_postgres$pg_major-data${b}, volume mà|the volume name in the Vietnamese docker compose down -v sentence|1"
+  "postgres-version|$readme|$volume_rm|the docker volume rm command for the current volume|2"
   "postgres-version|$runbook|pins the Postgres image (|the Postgres version of the English imageName bullet|1"
   "postgres-version|$runbook|pin image Postgres (|the Postgres version of the Vietnamese imageName bullet|1"
   "kafka-version|$kafka_cluster|    version: |the Strimzi Kafka version|1"

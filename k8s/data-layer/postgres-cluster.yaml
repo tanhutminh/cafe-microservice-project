@@ -23,7 +23,9 @@ spec:
   # - the postgres<major>-data volume name in docker-compose.yml.
   # - README.md's mentions of that volume.
   # - README.md's "Moving to a new Postgres major version" section and its Vietnamese
-  #   counterpart: the previous version and the previous volume they name.
+  #   counterpart, which describe the move from one specific version: update the steps for the
+  #   version being replaced (its image, volume name and mount path, and whether the Kafka volume
+  #   must go too), then test them.
   # - the Postgres major version docs/gke-cicd-runbook.md names for this file.
   # A new build or minor version triggers a rolling update, but with `instances: 1` there is
   # nothing to roll: no replica to upgrade first and no switchover target, so CNPG restarts the
