@@ -1195,6 +1195,24 @@ image pull or push fails the check instead of holding a required status pending 
 script steps in `test` have their own limit too: 2 minutes, or 5 for `deploy.test.sh`, which
 runs `deploy.sh` end to end dozens of times.
 
+GitHub gives every job a `GITHUB_TOKEN`, which its steps can use to call GitHub's API. By default
+this workflow grants that token no permissions (`permissions: {}`), and each job declares only the
+ones it uses. A compromised action can then do no more with the token than its job's permissions
+allow.
+
+| Job | Permissions | Used for |
+|---|---|---|
+| `changes` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checking out the code; outside a PR, also fetching any commits the comparison needs</li><li>On a PR, asking GitHub's API which files the PR changes</li></ul> |
+| `gitleaks` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checking out the code</li><li>On a PR, asking GitHub's API for the PR's commits</li></ul> |
+| `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checking out the code</li></ul> |
+| `build-and-push` | <ul><li>`contents: read`</li><li>`id-token: write`</li></ul> | <ul><li>Checking out the code</li><li>Requesting the OIDC token that Workload Identity Federation exchanges for a GCP access token</li></ul> |
+
+A new job needs its own `permissions` block that lists everything it uses, `contents: read`
+included; without one, it gets the empty default. The repo is public, so a job may still pass when a
+read permission is missing: check the block against what the steps do. The "GITHUB_TOKEN
+Permissions" group in a job's log doesn't match its block exactly: it also lists `Metadata: read`,
+which GitHub adds itself, and it leaves out `id-token: write`.
+
 **Why `test`'s Spotless check only means something on a `pull_request` run**: the project's
 `ratchetFrom: origin/master` setting only checks files that differ from `origin/master` — on a
 `push` to `master` itself, that diff is empty (the branch is being compared to itself), so the
@@ -3345,6 +3363,25 @@ Mọi job đều đặt `timeout-minutes` (từ 5 đến 20 phút, thay cho mặ
 1 lần pull/push image bị treo sẽ làm check fail thay vì giữ 1 required status ở trạng thái chờ
 hàng giờ; các step script trong `test` cũng có giới hạn riêng: 2 phút, hoặc 5 phút với
 `deploy.test.sh`, vì nó chạy `deploy.sh` từ đầu tới cuối hàng chục lần.
+
+GitHub cấp cho mỗi job 1 `GITHUB_TOKEN`, mà các step của job có thể dùng để gọi API của GitHub. Mặc
+định, workflow này không cấp quyền nào cho token đó (`permissions: {}`), và mỗi job chỉ khai báo
+những quyền mà nó dùng. Nhờ vậy, nếu 1 action bị chiếm quyền điều khiển, nó cũng không thể dùng
+token để vượt quá các quyền đã được khai báo cho job đang chạy nó.
+
+| Job | Quyền | Dùng để |
+|---|---|---|
+| `changes` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checkout code; khi chạy ngoài PR, còn tải thêm các commit cần để so sánh (nếu có)</li><li>Trên PR, hỏi API của GitHub xem PR thay đổi những file nào</li></ul> |
+| `gitleaks` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checkout code</li><li>Trên PR, hỏi API của GitHub xem PR có những commit nào</li></ul> |
+| `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checkout code</li></ul> |
+| `build-and-push` | <ul><li>`contents: read`</li><li>`id-token: write`</li></ul> | <ul><li>Checkout code</li><li>Xin token OIDC để Workload Identity Federation đổi lấy access token của GCP</li></ul> |
+
+Mỗi job mới cần 1 khối `permissions` riêng, liệt kê mọi quyền mà nó dùng, kể cả `contents: read`;
+nếu không có khối này, job sẽ dùng khai báo mặc định ở trên, tức là không có quyền nào. Repo này là
+public, nên 1 job vẫn có thể pass dù thiếu 1 quyền đọc: hãy đối chiếu khối `permissions` với những
+gì các step làm. Nhóm "GITHUB_TOKEN Permissions" trong log của job có khác đôi chút so với khối
+`permissions` của job đó: `Metadata: read` được GitHub tự động thêm, còn `id-token: write` thì không
+được log lại.
 
 **Vì sao kiểm tra Spotless của `test` chỉ có ý nghĩa thật trên 1 lần chạy `pull_request`**: cấu
 hình `ratchetFrom: origin/master` của dự án chỉ kiểm tra các file khác biệt so với

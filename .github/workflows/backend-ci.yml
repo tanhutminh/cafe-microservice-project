@@ -6,14 +6,15 @@ on:
   pull_request: {}
   workflow_dispatch: {}
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
       scripts: ${{ steps.filter.outputs.scripts }}
@@ -64,6 +65,9 @@ jobs:
   gitleaks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,6 +98,8 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     env:
       # The Maven checks take ~2 minutes, so a PR that changes neither backend code nor this file
       # skips them. On master they run whenever this job does, matching build-and-push's own gate:
@@ -216,6 +222,8 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     env:
       RUN_KUBECONFORM: >-
         ${{
