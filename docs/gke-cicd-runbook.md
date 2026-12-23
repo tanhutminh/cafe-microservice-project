@@ -996,13 +996,20 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   - `pins` — every file `scripts/check-consistency.sh` reads (the `files` list at its top), among
     them `README.md` and this runbook.
 
-  On a PR the filter compares against the base branch; on a push to `master`, against the branch
-  tip before that push (so a multi-commit push is judged as a whole). Deliberately has **no path
-  filter on the workflow's own trigger** (`on.push`/`on.pull_request`) — that would make the
-  whole workflow, not just a job, never run for an unrelated PR (e.g. frontend-only), and once
-  `changes`/`gitleaks`/`test`/`validate-manifests` are required status checks (see Branch
-  protection below), a PR with no check run for them is blocked from merging forever, not just
-  correctly skipped.
+  On a PR and on a push to `master`, the filter finds the changed files with `git diff`:
+  - On a PR, the job checks out a test merge commit: GitHub creates it by merging the PR into its
+    base branch (normally `master`), without changing that branch. That commit's first parent
+    (`HEAD^1`) is the base-branch commit the merge started from. The `base` step gets that parent's
+    SHA, and the filter compares the test merge commit against it. The empty `token` input makes
+    the filter use git here; by default, it uses the job's token to ask GitHub's API instead.
+  - On a push to `master`, the filter compares against the branch tip before that push (so a
+    multi-commit push is judged as a whole).
+
+  The workflow's own trigger (`on.push`/`on.pull_request`) has **no path filter**. A path filter
+  there would make the whole workflow, not just a job, never run for an unrelated PR (e.g.
+  frontend-only), and once `changes`/`gitleaks`/`test`/`validate-manifests` are required status
+  checks (see Branch protection below), a PR with no check run for them is blocked from merging
+  forever, not just correctly skipped.
 - **`gitleaks`** — secret scan (see `.gitleaksignore` below). Runs unconditionally on every run of
   the workflow (push to `master`, PR or `workflow_dispatch`), with no path filter — a secret can
   land in any file type (a pasted credential in a doc, a stray key in a YAML manifest), not just
@@ -1202,9 +1209,8 @@ allow.
 
 | Job | Permissions | Used for |
 |---|---|---|
-| `changes` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checking out the code; outside a PR, also fetching any commits the comparison needs</li><li>On a PR, asking GitHub's API which files the PR changes</li></ul> |
 | `gitleaks` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checking out the code</li><li>On a PR, asking GitHub's API for the PR's commits</li></ul> |
-| `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checking out the code</li></ul> |
+| `changes`, `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checking out the code</li></ul> |
 | `build-and-push` | <ul><li>`contents: read`</li><li>`id-token: write`</li></ul> | <ul><li>Checking out the code</li><li>Requesting the OIDC token that Workload Identity Federation exchanges for a GCP access token</li></ul> |
 
 A new job needs its own `permissions` block that lists everything it uses, `contents: read`
@@ -1212,6 +1218,16 @@ included; without one, it gets the empty default. The repo is public, so a job m
 read permission is missing: check the block against what the steps do. The "GITHUB_TOKEN
 Permissions" group in a job's log doesn't match its block exactly: it also lists `Metadata: read`,
 which GitHub adds itself, and it leaves out `id-token: write`.
+
+Every `actions/checkout` step sets `persist-credentials: false`. The action writes the job's
+`GITHUB_TOKEN` to a file so that git can fetch the code. With this setting, it deletes that file at
+the end of its own step instead of at the end of the job, so later steps can't read the token from
+it. Git commands in those steps run without a token.
+
+`changes` checks out the full history (`fetch-depth: 0`) so that it has both commits it compares. By
+default, `actions/checkout` fetches only the latest commit. On a PR, `HEAD^1` would then be missing.
+On a push, the filter would then have to fetch the previous branch tip itself, without a token,
+which fails on a private repo.
 
 **Why `test`'s Spotless check only means something on a `pull_request` run**: the project's
 `ratchetFrom: origin/master` setting only checks files that differ from `origin/master` — on a
@@ -3167,13 +3183,21 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   - `pins` — mọi file mà `scripts/check-consistency.sh` đọc (danh sách `files` ở đầu script),
     trong đó có `README.md` và runbook này.
 
-  Trên PR, filter so với nhánh base; trên 1 lần push lên `master`, so với đỉnh nhánh ngay trước
-  lần push đó (nên 1 lần push nhiều commit được xét như 1 khối). Cố tình **không đặt path filter
-  trên trigger của chính workflow** (`on.push`/`on.pull_request`) — nếu đặt, cả workflow (chứ
-  không chỉ 1 job) sẽ không bao giờ chạy cho 1 PR không liên quan (ví dụ: chỉ sửa frontend), và
-  một khi `changes`/`gitleaks`/`test`/`validate-manifests` đã là required status check (xem
-  Branch protection bên dưới), 1 PR không có lần chạy check nào cho chúng sẽ bị chặn merge vĩnh
-  viễn, chứ không chỉ được bỏ qua đúng cách.
+  Trên PR và khi push lên `master`, filter tìm các file thay đổi bằng `git diff`:
+  - Trên PR, job checkout 1 merge commit thử: GitHub tạo commit này bằng cách merge PR vào nhánh
+    base (thường là `master`) mà không làm thay đổi nhánh đó. Commit cha thứ nhất của merge commit
+    thử (`HEAD^1`) là commit trên nhánh base được dùng làm điểm bắt đầu cho lần merge. Step `base`
+    lấy SHA của commit cha này để filter so nó với merge commit thử. Vì input `token` được
+    đặt là chuỗi rỗng, filter dùng git ở đây; mặc định, filter dùng token của job để hỏi API của
+    GitHub.
+  - Khi push lên `master`, filter so với đỉnh nhánh ngay trước lần push đó (nên 1 lần push nhiều
+    commit được xét như 1 khối).
+
+  Trigger của chính workflow (`on.push`/`on.pull_request`) **không có path filter**. Nếu đặt path
+  filter ở đó, cả workflow (chứ không chỉ 1 job) sẽ không bao giờ chạy cho 1 PR không liên quan
+  (ví dụ: chỉ sửa frontend), và một khi `changes`/`gitleaks`/`test`/`validate-manifests` đã là
+  required status check (xem Branch protection bên dưới), 1 PR không có lần chạy check nào cho
+  chúng sẽ bị chặn merge vĩnh viễn, chứ không chỉ được bỏ qua đúng cách.
 - **`gitleaks`** — quét secret (xem `.gitleaksignore` bên dưới). Chạy vô điều kiện ở mọi lần chạy
   workflow (push lên `master`, PR hay `workflow_dispatch`), không có path filter nào — secret có
   thể lọt vào bất kỳ loại file nào (1 credential dán nhầm vào doc, 1 key lạc vào manifest YAML),
@@ -3371,9 +3395,8 @@ token để vượt quá các quyền đã được khai báo cho job đang ch�
 
 | Job | Quyền | Dùng để |
 |---|---|---|
-| `changes` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checkout code; khi chạy ngoài PR, còn tải thêm các commit cần để so sánh (nếu có)</li><li>Trên PR, hỏi API của GitHub xem PR thay đổi những file nào</li></ul> |
 | `gitleaks` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checkout code</li><li>Trên PR, hỏi API của GitHub xem PR có những commit nào</li></ul> |
-| `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checkout code</li></ul> |
+| `changes`, `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checkout code</li></ul> |
 | `build-and-push` | <ul><li>`contents: read`</li><li>`id-token: write`</li></ul> | <ul><li>Checkout code</li><li>Xin token OIDC để Workload Identity Federation đổi lấy access token của GCP</li></ul> |
 
 Mỗi job mới cần 1 khối `permissions` riêng, liệt kê mọi quyền mà nó dùng, kể cả `contents: read`;
@@ -3382,6 +3405,16 @@ public, nên 1 job vẫn có thể pass dù thiếu 1 quyền đọc: hãy đố
 gì các step làm. Nhóm "GITHUB_TOKEN Permissions" trong log của job có khác đôi chút so với khối
 `permissions` của job đó: `Metadata: read` được GitHub tự động thêm, còn `id-token: write` thì không
 được log lại.
+
+Mọi step `actions/checkout` đều đặt `persist-credentials: false`. Action này ghi `GITHUB_TOKEN` của
+job vào 1 file để git có thể tải code. Với thiết lập này, action xoá file đó ngay khi step của nó
+kết thúc thay vì đợi đến cuối job, nên các step sau không thể đọc token từ file. Các lệnh git trong
+những step đó chạy mà không có token.
+
+`changes` checkout toàn bộ lịch sử (`fetch-depth: 0`) để có đủ 2 commit cần so sánh. Mặc định,
+`actions/checkout` chỉ tải commit mới nhất. Nếu giữ mặc định này, trên PR sẽ thiếu `HEAD^1`. Còn
+khi push, sẽ thiếu commit vốn là đỉnh nhánh ngay trước lần push đó; filter phải tự tải commit này
+mà không có token, và việc này sẽ fail nếu repo là private.
 
 **Vì sao kiểm tra Spotless của `test` chỉ có ý nghĩa thật trên 1 lần chạy `pull_request`**: cấu
 hình `ratchetFrom: origin/master` của dự án chỉ kiểm tra các file khác biệt so với

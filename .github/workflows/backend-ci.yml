@@ -14,7 +14,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
       scripts: ${{ steps.filter.outputs.scripts }}
@@ -25,9 +24,24 @@ jobs:
       pins: ${{ steps.filter.outputs.pins }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Finds the base-branch commit to compare a PR against. That commit is HEAD^1, the test merge
+      # commit's first parent.
+      - name: Get the commit to compare a PR against
+        id: base
+        if: github.event_name == 'pull_request'
+        run: |
+          sha="$(git rev-parse HEAD^1)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          token: ''
+          base: ${{ steps.base.outputs.sha }}
           filters: |
             backend:
               - 'backend/**'
@@ -72,6 +86,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Scan for accidentally-committed secrets
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
@@ -125,6 +140,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Pinned by image digest rather than whatever shellcheck the runner image ships; the runbook
       # documents the same command for running the lint locally. GitHub documents Docker Hub's rate
@@ -233,6 +249,8 @@ jobs:
         }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Guard against data-layer resources leaking into the Helm-managed app chart
         run: |
@@ -326,6 +344,8 @@ jobs:
       IMAGE: us-central1-docker.pkg.dev/cafe-microservices/cafe-images/cafe-${{ matrix.service }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Compute the image's content-hash tag
         id: tag
