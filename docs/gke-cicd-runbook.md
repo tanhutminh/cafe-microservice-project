@@ -1202,6 +1202,23 @@ image pull or push fails the check instead of holding a required status pending 
 script steps in `test` have their own limit too: 2 minutes, or 5 for `deploy.test.sh`, which
 runs `deploy.sh` end to end dozens of times.
 
+When a push to a PR starts a new run while an earlier one is still in progress, the earlier run is
+cancelled, since its result is no longer needed. The workflow-level `concurrency` block does this.
+It puts each run in a group, and only one run per group can be in progress at a time:
+
+- **On a PR**, the group is named after the workflow and the PR number, so all runs of one PR share
+  it. A run that enters the group cancels the one in progress, because `cancel-in-progress` is true
+  on a PR. Without that setting, the new run would wait for the earlier one to finish.
+- **On a push to `master` or on `workflow_dispatch`**, the group is named after the workflow and the
+  run's own id, so each run is alone in its group. This block never cancels such a run or makes it
+  wait.
+
+GitHub doesn't check which commit is newer. If you rerun an older run of a PR while the run for the
+latest commit is in progress, the run for the latest commit is cancelled. The same can happen,
+though rarely, when two pushes come seconds apart, because GitHub doesn't guarantee the order in
+which their runs enter the group. In both cases, the PR can't be merged until all required checks of
+its latest commit pass (see "Branch protection" below). To fix that, rerun CI for the latest commit.
+
 GitHub gives every job a `GITHUB_TOKEN`, which its steps can use to call GitHub's API. By default
 this workflow grants that token no permissions (`permissions: {}`), and each job declares only the
 ones it uses. A compromised action can then do no more with the token than its job's permissions
@@ -3387,6 +3404,24 @@ Mọi job đều đặt `timeout-minutes` (từ 5 đến 20 phút, thay cho mặ
 1 lần pull/push image bị treo sẽ làm check fail thay vì giữ 1 required status ở trạng thái chờ
 hàng giờ; các step script trong `test` cũng có giới hạn riêng: 2 phút, hoặc 5 phút với
 `deploy.test.sh`, vì nó chạy `deploy.sh` từ đầu tới cuối hàng chục lần.
+
+Khi 1 lần push lên PR tạo ra 1 lần chạy mới trong khi lần chạy trước chưa xong, lần chạy trước sẽ bị
+huỷ, vì kết quả của nó không còn cần thiết. Việc này do khối `concurrency` ở cấp workflow đảm nhiệm.
+Khối này xếp mỗi lần chạy vào 1 nhóm, và mỗi nhóm chỉ cho phép 1 lần chạy diễn ra tại 1 thời điểm:
+
+- **Trên PR**, tên nhóm gồm tên workflow và số của PR, nên mọi lần chạy của cùng 1 PR đều chung 1
+  nhóm. Khi 1 lần chạy vào nhóm, nó huỷ lần đang chạy trong nhóm đó, vì `cancel-in-progress` là
+  true trên PR. Nếu không có thiết lập này, lần chạy mới sẽ phải chờ lần trước chạy xong.
+- **Khi push lên `master` hoặc chạy bằng `workflow_dispatch`**, tên nhóm gồm tên workflow và id của
+  chính lần chạy đó, nên mỗi lần chạy ở riêng 1 nhóm. Khối này không bao giờ huỷ những lần chạy đó
+  hay bắt chúng phải chờ.
+
+GitHub không xét xem commit nào mới hơn. Nếu bạn chạy lại 1 lần chạy cũ của PR trong lúc lần chạy
+của commit mới nhất chưa xong, thì chính lần chạy của commit mới nhất sẽ bị huỷ. Điều này cũng có
+thể xảy ra, dù hiếm, khi 2 lần push chỉ cách nhau vài giây, vì GitHub không đảm bảo các lần chạy sẽ
+vào nhóm theo đúng thứ tự push. Trong cả 2 trường hợp, PR không merge được cho tới khi mọi required
+check của commit mới nhất đều pass (xem "Branch protection" bên dưới). Để khắc phục, hãy chạy lại CI
+cho commit mới nhất.
 
 GitHub cấp cho mỗi job 1 `GITHUB_TOKEN`, mà các step của job có thể dùng để gọi API của GitHub. Mặc
 định, workflow này không cấp quyền nào cho token đó (`permissions: {}`), và mỗi job chỉ khai báo
