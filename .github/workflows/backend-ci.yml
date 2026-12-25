@@ -213,6 +213,10 @@ jobs:
           java-version: '21'
           cache: maven
           cache-dependency-path: backend/pom.xml
+          
+      - name: Repro - is the new dependency in the restored cache?
+        if: ${{ !cancelled() && steps.java.outcome == 'success' }}
+        run: test -d ~/.m2/repository/com/github/f4b6a3 && echo "REPRO yes" || echo "REPRO no"
 
       - id: spotless
         name: Check code formatting (Spotless)
