@@ -212,7 +212,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-          cache-dependency-path: backend/pom.xml
+          cache-dependency-path: backend/**/pom.xml
           
       - name: Repro - is the new dependency in the restored cache?
         if: ${{ !cancelled() && steps.java.outcome == 'success' }}
