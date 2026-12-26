@@ -56,9 +56,6 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
   newer, the floor `scripts/deploy.sh` enforces: it waits with the `--wait=watcher` status
   checks, which Helm 3 doesn't have, and earlier Helm 4 releases wait out the full timeout on a
   failed Deployment instead of reporting it as soon as the rest have settled.
-- `gitleaks` (only needed if you ever move the dev JWT keypair, or another `.gitleaksignore`-listed
-  credential, to a different file/line and must regenerate fingerprints — see `.gitleaksignore`
-  below; CI itself runs it via `gitleaks/gitleaks-action`, no local install needed for the pipeline).
 - `docker` with Docker Compose and Buildx (only needed locally, for Step 9: to run the pinned
   shellcheck lint, whose image CI runs itself, and to build all 6 images with
   `docker compose build`, or build them and start the whole stack with
@@ -695,7 +692,8 @@ deploys the images for the checked-out commit. Before any `helm upgrade` it abor
   content, and CI builds images only from `master` (Step 9). So either `HEAD` is a `master`
   commit no CI run built (e.g. one inside a merged branch) — deploy a commit CI built, such as
   `master`'s tip or a merge commit — or `master`'s `backend-ci` run for it is still running or
-  failed (wait, or fix it); if `master` has that content but no run built it, a
+  failed (wait, or resolve the error in the failed job's log; for a `gitleaks` finding, see
+  `.gitleaksignore` in Step 9); if `master` has that content but no run built it, a
   `workflow_dispatch` run of `backend-ci` on `master` builds it. The image may also have been
   removed as an old image (see "Removing old images"); in that case, deploy `master`'s tip. The
   check runs with your own gcloud credentials; the cluster's nodes pull with their own service
@@ -1010,11 +1008,27 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   frontend-only), and once `changes`/`gitleaks`/`test`/`validate-manifests` are required status
   checks (see Branch protection below), a PR with no check run for them is blocked from merging
   forever, not just correctly skipped.
-- **`gitleaks`** — secret scan (see `.gitleaksignore` below). Runs unconditionally on every run of
-  the workflow (push to `master`, PR or `workflow_dispatch`), with no path filter — a secret can
-  land in any file type (a pasted credential in a doc, a stray key in a YAML manifest), not just
-  backend Java source, so it isn't gated behind `changes` the way `test`/`validate-manifests`
-  are.
+- **`gitleaks`** — scans the full history of the checked-out commit for secrets, so a secret still
+  fails the job after a later commit deletes it. On a PR, that history is the PR's commits and those
+  of its base branch. gitleaks runs from an image pinned by digest, with these options:
+  - `--log-opts=HEAD` limits the scan to that history. By default, gitleaks scans every branch the
+    checkout fetched, so a secret on one branch would fail this job on every other PR and on
+    `master` too.
+  - `--verbose` prints each finding in the job's log, with its file, line and fingerprint. Without
+    it, the log says how many secrets were found, but not where.
+  - `--redact` prints `REDACTED` in the job's log in place of each secret found. The repo is public,
+    so anyone with a GitHub account can read that log.
+
+  A secret added only while resolving a merge conflict isn't found, because gitleaks reads the
+  output of `git log`, which by default shows no changes for merge commits. Nor does gitleaks scan
+  binary files, or files that its default config skips, such as images, PDFs and
+  `package-lock.json`.
+
+  The job runs every time the workflow does (push to `master`, PR or `workflow_dispatch`). Unlike
+  `test` and `validate-manifests`, it isn't gated behind `changes`, because a secret can land in any
+  file, including those that no output of `changes` covers, such as the files under `frontend/`.
+
+  If the job fails because of a finding, follow the steps under `.gitleaksignore` below.
 - **`test`** — only runs when the `backend`, `scripts`, `charts`, `k8s`, `dependabot`, `workflow`
   or `pins` output is true (or on `workflow_dispatch`). `charts` and `k8s` count because
   `deploy.test.sh` checks `deploy.sh` against files under `charts/` and `k8s/data-layer/`, and
@@ -1183,18 +1197,19 @@ Five jobs, all in [backend-ci.yml](https://github.com/tanhutminh/cafe-microservi
   labels the workflow passes), check whether Artifact Registry already has an image at that tag
   (`docker manifest inspect`), and only build+push if not. This makes the job idempotent: a
   `workflow_dispatch` run on `master`, or any later push to `master` on which `test` runs, builds
-  whatever is missing once that run's own Maven checks pass, regardless of what did or didn't get
-  rebuilt on any prior run — including content left unbuilt because an earlier run's `test` job
-  failed, which a plain "did this commit touch this service" check would otherwise permanently
-  miss. A push on which `test` doesn't run (say, frontend only) builds nothing, so after a failed
-  run, trigger `workflow_dispatch` on `master` if the images are needed before the next backend
-  change. The repository's immutable tags (GCP setup above) refuse any push that would move an
-  existing tag, so if `docker manifest inspect` fails transiently for an image that does exist,
-  the rebuilt image (with a different digest) is refused and the job fails — rerun the failed
-  job. Two runs of this job never work on the same service at once (a per-service `concurrency`
-  group), so two `master` runs close together don't both rebuild an unchanged service and have
-  the second push refused. With `queue: max`, runs of this job for one service wait in the group
-  rather than replacing each other, so whichever runs second checks only after the first has
+  whatever is missing once that run's own `test` and `gitleaks` jobs pass, regardless of what did or
+  didn't get rebuilt on any prior run — including content left unbuilt because an earlier run's
+  `test` or `gitleaks` job failed, which a plain "did this commit touch this service" check would
+  otherwise permanently miss. A push on which `test` doesn't run (say, frontend only) builds
+  nothing, so after a failed run, trigger `workflow_dispatch` on `master` if the images are needed
+  before the next backend change. If `gitleaks` failed because of a finding, first follow the steps
+  under `.gitleaksignore` below. The repository's immutable tags (GCP setup above) refuse any push
+  that would move an existing tag, so if `docker manifest inspect` fails transiently for an image
+  that does exist, the rebuilt image (with a different digest) is refused and the job fails — rerun
+  the failed job. Two runs of this job never work on the same service at once (a per-service
+  `concurrency` group), so two `master` runs close together don't both rebuild an unchanged service
+  and have the second push refused. With `queue: max`, runs of this job for one service wait in the
+  group rather than replacing each other, so whichever runs second checks only after the first has
   finished, and skips the build if the first pushed the image.
 
 Every job sets `timeout-minutes` (5 to 20 minutes, against GitHub's 360-minute default), so a hung
@@ -1226,8 +1241,7 @@ allow.
 
 | Job | Permissions | Used for |
 |---|---|---|
-| `gitleaks` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checking out the code</li><li>On a PR, asking GitHub's API for the PR's commits</li></ul> |
-| `changes`, `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checking out the code</li></ul> |
+| `changes`, `gitleaks`, `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checking out the code</li></ul> |
 | `build-and-push` | <ul><li>`contents: read`</li><li>`id-token: write`</li></ul> | <ul><li>Checking out the code</li><li>Requesting the OIDC token that Workload Identity Federation exchanges for a GCP access token</li></ul> |
 
 A new job needs its own `permissions` block that lists everything it uses, `contents: read`
@@ -1244,7 +1258,9 @@ it. Git commands in those steps run without a token.
 `changes` checks out the full history (`fetch-depth: 0`) so that it has both commits it compares. By
 default, `actions/checkout` fetches only the latest commit. On a PR, `HEAD^1` would then be missing.
 On a push, the filter would then have to fetch the previous branch tip itself, without a token,
-which fails on a private repo.
+which fails on a private repo. `gitleaks` and `test` check out the full history too: `gitleaks`
+because that is what it scans, and `test` because its Spotless check compares files with
+`origin/master` (see below).
 
 **Why `test`'s Spotless check only means something on a `pull_request` run**: the project's
 `ratchetFrom: origin/master` setting only checks files that differ from `origin/master` — on a
@@ -1254,12 +1270,52 @@ genuinely differs from `origin/master`. This is why branch protection (below) re
 every change — a direct push to `master` would bypass Spotless entirely, not just skip a
 redundant re-check.
 
-**`.gitleaksignore`** carries the fingerprints of the project's own deliberately-committed dev
-JWT keypair (see Step 5) — without it, a `workflow_dispatch` run (the only trigger that scans
-full history rather than just the pushed commits) would fail on a secret the project has already
-decided to keep public. Regenerate its fingerprints with `gitleaks detect --report-format json`
-if that keypair, or any other already-accepted dev credential, is ever moved to a different file
-or line.
+**`.gitleaksignore`** lists the fingerprints of the findings that gitleaks must not report. A
+fingerprint names a commit, a file, the gitleaks rule that matched (for example `private-key`) and a
+line. `.gitleaksignore` includes the fingerprints of the private key in the project's own
+deliberately-committed dev JWT keypair (see Step 4). Without them, every `gitleaks` run would fail
+because of a secret the project has decided to keep public.
+
+gitleaks reads only the lines each commit adds, so changing other lines of a file that holds the key
+causes no new finding. If a commit adds that private key again, for example in another file, the job
+fails.
+
+When the job fails because of new findings, its log prints a `Fingerprint:` line for each one. For
+each finding, first decide whether it is a real secret:
+
+- **The dev private key again, or not a real secret** (such as a made-up key in a test): add the
+  finding's fingerprint to `.gitleaksignore` in a new commit.
+- **A real secret**: follow the steps for a real secret below.
+
+A fingerprint stops matching when the SHA of the commit it names changes, so:
+
+- don't amend that commit or rebase its branch;
+- merge its PR with a merge commit, not with squash or rebase.
+
+If the job finds a real secret, revoke that secret first, because the repo is public. If the project
+still needs such a secret, create a new one and keep it out of the repo.
+
+Each fingerprint that the job's log prints for the leaked secret starts with the SHA of a commit
+that added the secret. Check where each of these commits is: run `git fetch`, then
+`git branch -r --contains <sha>`. If the output includes `origin/master`, the commit is already on
+`master`. What to do next depends on the result:
+
+- **Only on the PR's branch**: remove the secret from the branch's history and force-push the
+  branch. Deleting the secret in a new commit isn't enough, because the job still finds it in the
+  older one.
+- **Already on `master`**: in a PR, delete the secret from the current files and add every
+  fingerprint the job's log prints for it to `.gitleaksignore`.
+
+If the job fails on `master` because of a finding, real secret or not, no new image is built. Until
+the new fingerprints are on `master`, the job also fails on every new run of any PR into `master`
+that doesn't add them itself. After merging the PR that adds them:
+
+- Merge `master` into the branch of each PR whose job failed. Rerunning the job isn't enough,
+  because a rerun checks out the same commit again. On a PR whose commits are all Dependabot's,
+  comment `@dependabot rebase` instead: merging `master` would stop Dependabot from rebasing that PR
+  (see "Dependabot" below).
+- Run the workflow by hand on `master` (`workflow_dispatch`) to build any image that is still
+  missing.
 
 ### Pinned images
 
@@ -1269,10 +1325,10 @@ once, to read an old volume, and any minor version of the same major version can
 
 The digest follows a version tag in `backend/Dockerfile`'s Maven and JRE images, the four images in
 `docker-compose.yml`, the chart's `initContainer.image`, CNPG's `imageName` and the workflow's
-shellcheck image. With both a tag and a digest, Docker and Kubernetes use the digest alone, so a
-tag changed without its digest still runs the old image. Each digest is the one the registry
-reported for its tag at pinning time. For a multi-platform image that is its index, so Docker and
-Kubernetes still pick the variant for the machine's own platform.
+shellcheck and gitleaks images. With both a tag and a digest, Docker and Kubernetes use the digest
+alone, so a tag changed without its digest still runs the old image. Each digest is the one the
+registry reported for its tag at pinning time. For a multi-platform image that is its index, so
+Docker and Kubernetes still pick the variant for the machine's own platform.
 
 By its publisher's convention, a CNPG dated build tag never moves to a different image. Nothing in
 the registry enforces that, though, so `imageName` still carries a digest. Unlike Docker and
@@ -1433,9 +1489,9 @@ Dependabot does not update everything the repo pins. Besides the ignored updates
 change only by hand:
 
 - CNPG's `imageName`, the digests in the `ContainerImages` classes and Strimzi's `version`;
-- in the workflow: the shellcheck image, the Helm version, setup-java's `java-version`,
-  kubeconform (its version, its checksum and the two schema commits) and jv (its version, its
-  checksum and the Dependabot schema commit);
+- in the workflow: the shellcheck and gitleaks images, the Helm version, setup-java's
+  `java-version`, kubeconform (its version, its checksum and the two schema commits) and jv (its
+  version, its checksum and the Dependabot schema commit);
 - `backend/pom.xml`'s `java.version`, and the google-java-format and sortpom versions in its
   Spotless configuration;
 - the chart and manifest versions in Step 3.
@@ -2253,9 +2309,6 @@ mục "Yêu cầu môi trường").
   thiểu mà `scripts/deploy.sh` bắt buộc: script chờ bằng cơ chế kiểm tra trạng thái
   `--wait=watcher`, thứ mà Helm 3 không có, còn các bản Helm 4 cũ hơn sẽ chờ tới hết timeout với 1
   Deployment đã fail thay vì báo lỗi ngay khi các resource còn lại đã ổn định.
-- `gitleaks` (chỉ cần khi bạn di chuyển cặp khoá JWT dev, hay bất kỳ credential nào khác nằm trong
-  `.gitleaksignore`, sang file/dòng khác và phải tạo lại fingerprint — xem `.gitleaksignore` bên
-  dưới; bản thân CI chạy nó qua `gitleaks/gitleaks-action`, không cần cài local cho pipeline).
 - `docker` cùng Docker Compose và Buildx (chỉ cần ở local, cho Bước 9: để chạy lint shellcheck đã
   pin bằng đúng image mà CI tự chạy, và để build cả 6 image bằng `docker compose build`, hoặc
   build chúng rồi khởi động toàn bộ stack bằng `docker compose up -d --build --wait`, việc mà
@@ -2897,12 +2950,13 @@ deploy image ứng với commit đang checkout. Trước mọi lần `helm upgra
   `HEAD`, và CI chỉ build image từ `master` (Bước 9). Vậy hoặc `HEAD` là 1 commit `master` mà chưa
   lần chạy CI nào build (ví dụ 1 commit bên trong 1 nhánh đã merge) — hãy deploy 1 commit mà CI đã
   build, như đỉnh của `master` hoặc 1 merge commit — hoặc lần chạy `backend-ci` trên `master` cho
-  nó vẫn đang chạy hoặc đã fail (chờ, hoặc sửa lỗi); nếu `master` đã có nội dung đó nhưng chưa lần
-  chạy nào build nó, chạy `workflow_dispatch` cho `backend-ci` trên `master` để build. Image đó cũng
-  có thể đã bị xoá vì là image cũ (xem "Xoá image cũ"); khi đó, hãy deploy đỉnh của `master`. Bước
-  kiểm tra này dùng credential gcloud của chính bạn; còn node của cluster pull image bằng service
-  account riêng của chúng, được cấp `roles/artifactregistry.reader` ở phần thiết lập GCP của
-  Bước 9.
+  `HEAD` vẫn đang chạy hoặc đã fail (hãy chờ, hoặc xử lý lỗi ghi trong log của job bị fail; nếu
+  `gitleaks` fail vì 1 phát hiện (finding), xem phần `.gitleaksignore` ở Bước 9); nếu `master` đã có
+  nội dung đó nhưng chưa lần chạy nào build nó, chạy `workflow_dispatch` cho `backend-ci` trên
+  `master` để build. Image đó cũng có thể đã bị xoá vì là image cũ (xem "Xoá image cũ"); khi đó, hãy
+  deploy đỉnh của `master`. Bước kiểm tra này dùng credential gcloud của chính bạn; còn node của
+  cluster pull image bằng service account riêng của chúng, được cấp `roles/artifactregistry.reader`
+  ở phần thiết lập GCP của Bước 9.
 
 Nếu không, nó chạy `helm dependency build --skip-refresh` (để subchart `cafe-service` đã đóng gói
 luôn khớp với `charts/cafe-service`), rồi `helm upgrade --install` với
@@ -3215,10 +3269,27 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   (ví dụ: chỉ sửa frontend), và một khi `changes`/`gitleaks`/`test`/`validate-manifests` đã là
   required status check (xem Branch protection bên dưới), 1 PR không có lần chạy check nào cho
   chúng sẽ bị chặn merge vĩnh viễn, chứ không chỉ được bỏ qua đúng cách.
-- **`gitleaks`** — quét secret (xem `.gitleaksignore` bên dưới). Chạy vô điều kiện ở mọi lần chạy
-  workflow (push lên `master`, PR hay `workflow_dispatch`), không có path filter nào — secret có
-  thể lọt vào bất kỳ loại file nào (1 credential dán nhầm vào doc, 1 key lạc vào manifest YAML),
-  không riêng gì Java backend, nên không bị gate theo `changes` như `test`/`validate-manifests`.
+- **`gitleaks`** — quét secret trong toàn bộ lịch sử của commit được checkout, nên 1 secret vẫn làm
+  job fail dù đã bị 1 commit sau đó xoá. Trên PR, lịch sử này gồm các commit của PR và của
+  nhánh base. gitleaks chạy từ 1 image được pin theo digest, với các tuỳ chọn sau:
+  - `--log-opts=HEAD` giới hạn việc quét trong lịch sử đó. Nếu không có tuỳ chọn này, gitleaks sẽ
+    quét mọi nhánh mà bước checkout đã tải về, nên chỉ cần 1 nhánh có secret là job này fail trên
+    mọi PR khác và cả trên `master`.
+  - `--verbose` in từng phát hiện (finding) ra log của job, kèm file, dòng và fingerprint. Nếu không
+    có tuỳ chọn này, log chỉ cho biết tìm thấy bao nhiêu secret, chứ không cho biết chúng nằm ở đâu.
+  - `--redact` in `REDACTED` ra log của job thay cho từng secret tìm thấy. Repo này là public, nên
+    bất kỳ ai có tài khoản GitHub đều đọc được log đó.
+
+  Nếu 1 secret được thêm vào do việc giải quyết merge conflict và không commit nào khác thêm secret
+  đó, gitleaks sẽ không phát hiện được. Lý do là gitleaks đọc output của `git log`, mà mặc định lệnh
+  này không hiện thay đổi của các merge commit. gitleaks cũng không quét file nhị phân hay những
+  file mà config mặc định của gitleaks bỏ qua, như ảnh, PDF và `package-lock.json`.
+
+  Job này chạy mỗi khi workflow chạy (push lên `master`, PR hay `workflow_dispatch`). Khác với
+  `test` và `validate-manifests`, nó không bị gate theo `changes`, vì secret có thể lọt vào bất kỳ
+  file nào, kể cả những file không thuộc output nào của `changes`, như các file trong `frontend/`.
+
+  Nếu job fail vì 1 phát hiện, hãy làm theo các bước ở phần `.gitleaksignore` bên dưới.
 - **`test`** — chỉ chạy khi output `backend`, `scripts`, `charts`, `k8s`, `dependabot`, `workflow`
   hoặc `pins` là true (hoặc khi `workflow_dispatch`). Có `charts` và `k8s` vì `deploy.test.sh` đối
   chiếu `deploy.sh` với các file trong `charts/` và `k8s/data-layer/`, và có `charts` còn vì job
@@ -3384,21 +3455,22 @@ có credential tĩnh nào cần lưu hay có thể bị lộ.
   ra, và về hằng số `salt` — tăng giá trị này để buộc tag của mọi service đổi ngay cả khi không
   input nào trong số đó thay đổi, ví dụ khi đổi build argument hoặc label do workflow truyền vào),
   kiểm tra xem Artifact Registry đã có image ở tag đó chưa (`docker manifest inspect`), và chỉ
-  build+push nếu chưa có. Điều này làm job trở nên idempotent: 1 lần chạy `workflow_dispatch`
-  trên `master`, hoặc bất kỳ lần push nào sau đó lên `master` mà `test` có chạy, sẽ build những
-  gì còn thiếu sau khi các kiểm tra Maven của chính lần chạy đó pass, bất kể lần chạy trước đã
-  build hay chưa build gì — kể cả nội dung còn chưa được build vì job `test` của 1 lần chạy trước
-  thất bại, thứ mà 1 kiểm tra kiểu "commit này có đụng tới service này không" đơn thuần sẽ bỏ sót
-  vĩnh viễn. Push nào mà `test` không chạy (ví dụ chỉ sửa frontend) thì không build gì, nên sau 1
-  lần chạy thất bại, hãy kích hoạt `workflow_dispatch` trên `master` nếu cần image trước lần đổi
-  backend kế tiếp. Immutable tags của repository (phần thiết lập GCP ở trên) từ chối mọi lần push
-  làm 1 tag đã có trỏ sang image khác, nên nếu `docker manifest inspect` lỗi tạm thời với 1 image
-  thật ra đã có, image build lại (với digest khác) bị từ chối và job fail — hãy chạy lại job bị
-  fail. 2 lần chạy của job này không bao giờ làm cùng 1 service cùng lúc (1 nhóm `concurrency` cho
-  mỗi service), nên 2 lần chạy trên `master` sát nhau không cùng build lại 1 service không đổi rồi
-  bị từ chối lần push thứ 2. Với `queue: max`, các lần chạy job này cho cùng 1 service chờ trong
-  nhóm thay vì thay thế nhau, nên lần nào chạy sau chỉ kiểm tra khi lần trước đã xong, và bỏ qua
-  bước build nếu lần trước đã push image.
+  build+push nếu chưa có. Điều này làm job trở nên idempotent: 1 lần chạy `workflow_dispatch` trên
+  `master`, hoặc bất kỳ lần push nào sau đó lên `master` mà `test` có chạy, sẽ đợi job `test` và
+  `gitleaks` của chính lần chạy đó pass rồi build những gì còn thiếu, bất kể lần chạy trước đã build
+  hay chưa build gì — kể cả nội dung còn chưa được build vì job `test` hoặc `gitleaks` của 1 lần
+  chạy trước thất bại, thứ mà 1 kiểm tra kiểu "commit này có đụng tới service này không" đơn thuần
+  sẽ bỏ sót vĩnh viễn. Push nào mà `test` không chạy (ví dụ chỉ sửa frontend) thì không build gì,
+  nên sau 1 lần chạy thất bại, hãy kích hoạt `workflow_dispatch` trên `master` nếu cần image trước
+  lần đổi backend kế tiếp. Nếu `gitleaks` fail vì 1 phát hiện, trước hết hãy làm theo các bước ở
+  phần `.gitleaksignore` bên dưới. Immutable tags của repository (phần thiết lập GCP ở trên) từ chối
+  mọi lần push làm 1 tag đã có trỏ sang image khác, nên nếu `docker manifest inspect` lỗi tạm thời
+  với 1 image thật ra đã có, image build lại (với digest khác) bị từ chối và job fail — hãy chạy lại
+  job bị fail. 2 lần chạy của job này không bao giờ làm cùng 1 service cùng lúc (1 nhóm
+  `concurrency` cho mỗi service), nên 2 lần chạy trên `master` sát nhau không cùng build lại 1
+  service không đổi rồi bị từ chối lần push thứ 2. Với `queue: max`, các lần chạy job này cho cùng 1
+  service chờ trong nhóm thay vì thay thế nhau, nên lần nào chạy sau chỉ kiểm tra khi lần trước đã
+  xong, và bỏ qua bước build nếu lần trước đã push image.
 
 Mọi job đều đặt `timeout-minutes` (từ 5 đến 20 phút, thay cho mặc định 360 phút của GitHub), nên
 1 lần pull/push image bị treo sẽ làm check fail thay vì giữ 1 required status ở trạng thái chờ
@@ -3430,8 +3502,7 @@ token để vượt quá các quyền đã được khai báo cho job đang ch�
 
 | Job | Quyền | Dùng để |
 |---|---|---|
-| `gitleaks` | <ul><li>`contents: read`</li><li>`pull-requests: read`</li></ul> | <ul><li>Checkout code</li><li>Trên PR, hỏi API của GitHub xem PR có những commit nào</li></ul> |
-| `changes`, `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checkout code</li></ul> |
+| `changes`, `gitleaks`, `test`, `validate-manifests` | <ul><li>`contents: read`</li></ul> | <ul><li>Checkout code</li></ul> |
 | `build-and-push` | <ul><li>`contents: read`</li><li>`id-token: write`</li></ul> | <ul><li>Checkout code</li><li>Xin token OIDC để Workload Identity Federation đổi lấy access token của GCP</li></ul> |
 
 Mỗi job mới cần 1 khối `permissions` riêng, liệt kê mọi quyền mà nó dùng, kể cả `contents: read`;
@@ -3449,7 +3520,9 @@ những step đó chạy mà không có token.
 `changes` checkout toàn bộ lịch sử (`fetch-depth: 0`) để có đủ 2 commit cần so sánh. Mặc định,
 `actions/checkout` chỉ tải commit mới nhất. Nếu giữ mặc định này, trên PR sẽ thiếu `HEAD^1`. Còn
 khi push, sẽ thiếu commit vốn là đỉnh nhánh ngay trước lần push đó; filter phải tự tải commit này
-mà không có token, và việc này sẽ fail nếu repo là private.
+mà không có token, và việc này sẽ fail nếu repo là private. `gitleaks` và `test` cũng checkout toàn
+bộ lịch sử: `gitleaks` để quét secret, còn bước kiểm tra Spotless của `test` để so sánh các file với
+`origin/master` (xem bên dưới).
 
 **Vì sao kiểm tra Spotless của `test` chỉ có ý nghĩa thật trên 1 lần chạy `pull_request`**: cấu
 hình `ratchetFrom: origin/master` của dự án chỉ kiểm tra các file khác biệt so với
@@ -3459,11 +3532,51 @@ trên 1 PR, nơi nhánh PR thực sự khác `origin/master`. Đây là lý do b
 yêu cầu PR cho mọi thay đổi — 1 lần push trực tiếp lên `master` sẽ bỏ qua Spotless hoàn toàn, chứ
 không chỉ bỏ qua 1 lần kiểm tra lại thừa.
 
-**`.gitleaksignore`** chứa fingerprint của cặp khoá JWT dev mà dự án đã cố tình commit công khai
-(xem Bước 5) — thiếu nó, 1 lần chạy `workflow_dispatch` (trigger duy nhất quét toàn bộ lịch sử
-thay vì chỉ các commit vừa push) sẽ fail vì 1 secret mà dự án đã quyết định giữ công khai. Tạo
-lại fingerprint bằng `gitleaks detect --report-format json` nếu cặp khoá đó, hay bất kỳ credential
-dev nào khác đã được chấp nhận, bị chuyển sang file hoặc dòng khác.
+**`.gitleaksignore`** liệt kê fingerprint của những phát hiện mà gitleaks phải bỏ qua. Mỗi
+fingerprint chỉ rõ 1 commit, 1 file, 1 rule của gitleaks (ví dụ `private-key`) và 1 dòng.
+`.gitleaksignore` có các fingerprint của private key trong cặp khoá JWT dev mà dự án đã cố tình
+commit công khai (xem Bước 4). Nếu thiếu các fingerprint đó, mọi lần chạy `gitleaks` đều fail vì 1
+secret mà dự án đã quyết định giữ công khai.
+
+gitleaks chỉ đọc những dòng mà mỗi commit thêm vào, nên việc sửa các dòng khác trong file chứa key
+sẽ không tạo ra phát hiện mới. Nếu 1 commit thêm lại private key đó, ví dụ vào 1 file khác, job sẽ
+fail.
+
+Khi job fail vì có phát hiện mới, log của job có 1 dòng `Fingerprint:` cho từng phát hiện. Với từng
+phát hiện, trước hết hãy xác định đó có phải secret thật không:
+
+- **Vẫn là private key dev nói trên, hoặc không phải secret thật** (ví dụ 1 key giả dùng trong
+  test): thêm fingerprint của phát hiện đó vào `.gitleaksignore` trong 1 commit mới.
+- **Secret thật**: làm theo các bước dành cho secret thật bên dưới.
+
+1 fingerprint sẽ không còn khớp nếu SHA của commit ghi trong fingerprint đó thay đổi, vì vậy:
+
+- đừng amend commit đó hay rebase nhánh chứa commit đó;
+- hãy merge PR chứa commit đó bằng merge commit, không dùng squash hay rebase.
+
+Nếu job phát hiện 1 secret thật, trước hết hãy thu hồi secret đó, vì repo này là public. Nếu dự án
+vẫn cần 1 secret như vậy, hãy tạo secret mới và đừng đưa nó vào repo.
+
+Trong log của job, mỗi fingerprint của secret bị lộ đều bắt đầu bằng SHA của 1 commit đã thêm
+secret đó. Hãy kiểm tra xem từng commit này đang nằm ở đâu: chạy `git fetch`, rồi
+`git branch -r --contains <sha>`. Nếu output có `origin/master` thì commit đã có trên `master`. Việc
+cần làm tiếp theo tuỳ vào kết quả:
+
+- **Chỉ có trên nhánh của PR**: xoá secret khỏi lịch sử của nhánh rồi force-push nhánh đó. Nếu chỉ
+  xoá secret trong 1 commit mới thì chưa đủ, vì job vẫn tìm thấy secret đó trong commit cũ.
+- **Đã có trên `master`**: trong 1 PR, xoá secret khỏi các file hiện tại, đồng thời thêm mọi
+  fingerprint của secret đó (xem log của job) vào `.gitleaksignore`.
+
+Nếu job fail trên `master` vì 1 phát hiện của gitleaks, dù đó là secret thật hay không, sẽ không có
+image mới nào được build. Chừng nào `master` chưa có các fingerprint mới, job cũng sẽ fail ở mọi lần
+chạy mới của bất kỳ PR nào vào `master`, trừ khi chính PR đó thêm các fingerprint này. Sau khi merge
+PR chứa các fingerprint đó:
+
+- Merge `master` vào nhánh của từng PR có job bị fail. Nếu chỉ chạy lại job thì chưa đủ, vì lần chạy
+  lại vẫn checkout đúng commit cũ. Với PR chỉ gồm commit của Dependabot, đừng merge `master` mà hãy
+  comment `@dependabot rebase`, vì việc merge sẽ khiến Dependabot ngừng rebase PR đó (xem
+  "Dependabot" bên dưới).
+- Chạy workflow bằng tay trên `master` (`workflow_dispatch`) để build những image còn thiếu.
 
 ### Các image được pin
 
@@ -3474,11 +3587,11 @@ image này 1 lần, để đọc 1 volume cũ, và mọi minor version của cù
 
 Digest được ghi ngay sau 1 tag có ghi phiên bản ở các image sau: image Maven và image JRE trong
 `backend/Dockerfile`, 4 image trong `docker-compose.yml`, `initContainer.image` của chart,
-`imageName` của CNPG và image shellcheck của workflow. Khi có cả tag lẫn digest, Docker và
-Kubernetes chỉ dựa vào digest, nên nếu đổi tag mà quên đổi digest thì vẫn chạy image cũ. Mỗi
-digest là digest mà registry trả về cho tag đó vào lúc pin. Với 1 image đa nền tảng, đó là digest
-của index (multi-platform index), nên Docker và Kubernetes vẫn tự chọn đúng bản cho nền tảng của
-từng máy.
+`imageName` của CNPG, image shellcheck và image gitleaks của workflow. Khi có cả tag lẫn digest,
+Docker và Kubernetes chỉ dựa vào digest, nên nếu đổi tag mà quên đổi digest thì vẫn chạy image cũ.
+Mỗi digest là digest mà registry trả về cho tag đó vào lúc pin. Với 1 image đa nền tảng, đó là
+digest của index (multi-platform index), nên Docker và Kubernetes vẫn tự chọn đúng bản cho nền tảng
+của từng máy.
 
 Theo quy ước của bên phát hành image CNPG, 1 tag build có ghi ngày không bao giờ bị trỏ sang image
 khác. Tuy nhiên, registry không có cơ chế nào bảo đảm điều đó, nên `imageName` vẫn cần kèm digest.
@@ -3639,9 +3752,9 @@ Dependabot không cập nhật mọi thứ repo đang pin. Ngoài các bản c�
 thứ sau chỉ đổi bằng tay:
 
 - `imageName` của CNPG, các digest trong các class `ContainerImages` và `version` của Strimzi;
-- trong workflow: image shellcheck, phiên bản Helm, `java-version` của setup-java, kubeconform
-  (phiên bản, checksum và 2 commit schema) và jv (phiên bản, checksum và commit của schema
-  Dependabot);
+- trong workflow: image shellcheck và image gitleaks, phiên bản Helm, `java-version` của setup-java,
+  kubeconform (phiên bản, checksum và 2 commit schema) và jv (phiên bản, checksum và commit của
+  schema Dependabot);
 - `java.version` của `backend/pom.xml`, và phiên bản google-java-format và sortpom trong cấu hình
   Spotless của nó;
 - phiên bản chart và manifest ở Bước 3.
