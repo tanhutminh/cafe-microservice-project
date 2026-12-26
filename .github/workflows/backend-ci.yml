@@ -52,6 +52,7 @@ jobs:
             # .gitignore too: deploy.sh's repo-state check and deploy.test.sh's cases rely on its
             # patterns (target/, *-local.yml, charts/*/charts/*.tgz).
             scripts:
+              - '.githooks/**'
               - 'scripts/**'
               - 'docker/**'
               - 'docker-compose.yml'
@@ -62,9 +63,9 @@ jobs:
               - 'k8s/**'
             dependabot:
               - '.github/dependabot.yml'
-            # This file itself: every job and step gated on the outputs above also runs when it
-            # changes, so an edit to any step is exercised on the same PR (and deploy.test.sh,
-            # which reads this file, reruns).
+            # This file itself. When it changes, all the jobs and steps gated on the outputs above
+            # run, so a PR that edits one of them runs the edited version before merging. They
+            # include the test suites that read this file.
             workflow:
               - '.github/workflows/backend-ci.yml'
             pins:
@@ -85,7 +86,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,10 +93,10 @@ jobs:
           persist-credentials: false
 
       - name: Scan for accidentally-committed secrets
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: 'false'
+        run: >-
+          docker run --rm -v "$PWD:/repo:ro" -w /repo
+          ghcr.io/gitleaks/gitleaks:v8.24.3@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055
+          git --redact --verbose --log-opts=HEAD
 
   test:
     needs: changes
@@ -155,7 +155,7 @@ jobs:
         run: >-
           docker run --rm -v "$PWD:/mnt:ro" -w /mnt
           koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
-          -x scripts/*.sh charts/*/files/*.sh docker/*/*.sh
+          -x .githooks/pre-* .githooks/test/*.sh scripts/*.sh charts/*/files/*.sh docker/*/*.sh
 
       - name: Check consistency
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -181,6 +181,16 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 2
         run: bash scripts/check-consistency.test.sh
+
+      - name: Test the pre-commit hook
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 2
+        run: bash .githooks/test/pre-commit.test.sh
+
+      - name: Test the pre-push hook
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 2
+        run: bash .githooks/test/pre-push.test.sh
 
       - name: Test the image-tag script
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
