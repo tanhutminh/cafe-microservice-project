@@ -1,0 +1,55 @@
+#!/bin/sh
+# Blocks `git commit` if the staged changes seem to contain a secret, or if a changed file
+# fails formatting. gitleaks scans the staged changes, in a container of the image CI runs.
+# The backend formatting check runs `mvn spotless:check`, whose ratchetFrom (backend/pom.xml)
+# limits it to files changed since the current branch forked from origin/master, staged or
+# not, plus new untracked files. Prettier has no such feature, so the frontend check covers
+# only the staged .ts/.html/.scss files under frontend/src/, as they are in the working tree.
+repo_root="$(git rev-parse --show-toplevel)"
+
+echo "pre-commit: scanning the staged changes for secrets (gitleaks)..."
+workflow=.github/workflows/backend-ci.yml
+image=$(grep -oE 'ghcr\.io/gitleaks/gitleaks:[^@[:space:]]+@sha256:[0-9a-f]{64}' "$repo_root/$workflow")
+index=$(git rev-parse --path-format=absolute --git-path index)
+gitleaks_status=1
+if [ "$(printf '%s\n' "$image" | grep -c .)" -ne 1 ]; then
+    echo "pre-commit: expected exactly one gitleaks image in $workflow."
+elif [ "${index#"$repo_root"/}" = "$index" ]; then
+    echo "pre-commit: the gitleaks container can't read the index $index, because it is outside $repo_root. If this is a linked worktree, commit from a separate clone instead (see 'Git hooks' in README.md)."
+else
+    MSYS_NO_PATHCONV=1 docker run --rm -v "$repo_root:/repo:ro" -w /repo \
+        -e "GIT_INDEX_FILE=${index#"$repo_root"/}" \
+        -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=color.diff -e GIT_CONFIG_VALUE_0=false "$image" \
+        git --pre-commit --staged --redact --verbose --no-banner --exit-code 2
+    gitleaks_status=$?
+fi
+
+echo "pre-commit: checking backend formatting (mvn spotless:check)..."
+( cd "$repo_root/backend" && mvn -q spotless:check )
+backend_status=$?
+
+staged_frontend_files=$(git diff --cached --name-only --diff-filter=ACMR | grep '^frontend/src/' | grep -E '\.(ts|html|scss)$')
+frontend_status=0
+if [ -n "$staged_frontend_files" ]; then
+    echo "pre-commit: checking frontend formatting (prettier --check)..."
+    relative_files=$(printf '%s\n' "$staged_frontend_files" | sed 's|^frontend/||')
+    # Runs the installed binary directly, because `npx prettier` can hang when a git hook runs it.
+    ( cd "$repo_root/frontend" && printf '%s\n' "$relative_files" | xargs ./node_modules/.bin/prettier --check )
+    frontend_status=$?
+fi
+
+if [ $gitleaks_status -ne 0 ] || [ $backend_status -ne 0 ] || [ $frontend_status -ne 0 ]; then
+    echo ""
+    [ $backend_status -ne 0 ] && echo "pre-commit: backend formatting check FAILED. Run 'cd backend && mvn spotless:apply' to fix, then run 'git add' again on the files you are committing."
+    [ $frontend_status -ne 0 ] && echo "pre-commit: frontend formatting check FAILED. Run 'cd frontend && npx prettier --write <file>' to fix, then 'git add' the file again. If Prettier is missing, run 'npm install' in frontend/."
+    if [ $gitleaks_status -eq 2 ]; then
+        echo "pre-commit: gitleaks FOUND A POSSIBLE SECRET (see its output above). Follow 'When the pre-commit hook finds a secret' in docs/gke-cicd-runbook.md, Step 9."
+        echo "Commit aborted."
+    else
+        [ $gitleaks_status -ne 0 ] && echo "pre-commit: the secret scan COULD NOT RUN (see the error above)."
+        echo "Commit aborted. Fix the errors above, or run 'git commit --no-verify' to bypass (not recommended)."
+    fi
+    exit 1
+fi
+
+exit 0

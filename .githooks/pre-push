@@ -1,0 +1,24 @@
+#!/bin/sh
+# Blocks `git push` if either test suite fails: the backend's full `mvn test` reactor
+# (Testcontainers classes included, so Docker must be running) and the frontend's
+# `npm run test:coverage`, which also enforces the coverage floor in angular.json.
+# CI's backend-ci `test` job can run the backend tests again; no CI job runs the frontend's.
+repo_root="$(git rev-parse --show-toplevel)"
+
+echo "pre-push: running backend test suite (mvn test)..."
+( cd "$repo_root/backend" && mvn -q test )
+backend_status=$?
+
+echo "pre-push: running frontend test suite (npm run test:coverage)..."
+( cd "$repo_root/frontend" && npm run test:coverage --silent )
+frontend_status=$?
+
+if [ $backend_status -ne 0 ] || [ $frontend_status -ne 0 ]; then
+    echo ""
+    [ $backend_status -ne 0 ] && echo "pre-push: backend tests FAILED."
+    [ $frontend_status -ne 0 ] && echo "pre-push: frontend tests FAILED."
+    echo "Push aborted. Fix the errors above and commit any code changes, or run 'git push --no-verify' to bypass (not recommended)."
+    exit 1
+fi
+
+exit 0

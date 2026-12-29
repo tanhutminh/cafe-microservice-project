@@ -98,7 +98,7 @@ build_set_args() {
         "MISSING or inaccessible: $_bsa_image" \
         "If gcloud's error above is not a not-found error (authentication, permission or network, for example), fix that first, e.g. \`gcloud auth login\`, and rerun." \
         "Otherwise: tags are computed from the backend/ content committed at $_bsa_ref, and CI builds images only from master." \
-        "So either $_bsa_ref is a master commit no CI run built (e.g. one inside a merged branch) - deploy a commit CI built, such as master's tip or a merge commit - or master's backend-ci run for it is still running or failed (wait, or fix it)." \
+        "So either $_bsa_ref is a master commit no CI run built (e.g. one inside a merged branch) - deploy a commit CI built, such as master's tip or a merge commit - or master's backend-ci run for it is still running or failed (wait, or resolve the error in the failed job's log; for a gitleaks finding, see .gitleaksignore in docs/gke-cicd-runbook.md, Step 9)." \
         "If master has that content but no run built it, run backend-ci via workflow_dispatch on master (docs/gke-cicd-runbook.md, Step 9)." >&2
       return 1
     fi
