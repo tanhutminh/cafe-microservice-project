@@ -1405,9 +1405,11 @@ numbers can differ), then also add the one that the hook prints.
 
 ### Pinned images
 
-Every third-party container image in the repo's own files is pinned by digest, except the old
-Postgres image in `README.md`'s "Moving to a new Postgres major version". The steps there run it
-once, to read an old volume, and any minor version of the same major version can do that.
+Every third-party container image in the repo's own files is pinned by digest, except the two
+Postgres images in `README.md`'s "Moving to a new Postgres major version". The steps there use the
+old version's image to read an old volume and the new version's image to dump that volume's data.
+Neither task needs a particular minor version, so both images have only a major version tag,
+without a digest.
 
 The digest follows a version tag in `backend/Dockerfile`'s Maven and JRE images, the four images in
 `docker-compose.yml`, the chart's `initContainer.image`, CNPG's `imageName` and the workflow's
@@ -1447,8 +1449,8 @@ workflow; the `pre-commit` hook reads it from there. Bumping the Maven or JRE im
 rebuilds all six.
 
 `scripts/check-consistency.sh`, which `test` runs (see "What the workflow does"), fails when the
-copies of a pin differ. The tags of the Postgres and Kafka images, and Strimzi's `version`, must
-repeat the Postgres and Kafka versions in full. The `postgres<major>-data` volume name in
+copies of a pin differ. The tags of the pinned Postgres and Kafka images, and Strimzi's `version`,
+must repeat the Postgres and Kafka versions in full. The `postgres<major>-data` volume name in
 `docker-compose.yml` and `README.md`, and this runbook's Postgres copies, carry only the major
 version. This runbook's Kafka copies carry only the major.minor version. So a Postgres minor bump
 or a Kafka patch bump leaves these copies as they are. Java is compared by its major version
@@ -3758,10 +3760,11 @@ fingerprint mà hook in ra.
 
 ### Các image được pin
 
-Mọi image container của bên thứ ba khai báo trong repo đều được pin theo digest, trừ image Postgres
-cũ ở mục "Chuyển sang 1 major version mới của Postgres" của `README.md`. Các bước ở đó chỉ chạy
-image này 1 lần, để đọc 1 volume cũ, và mọi minor version của cùng major version đều làm được việc
-đó.
+Mọi image container của bên thứ ba khai báo trong repo đều được pin theo digest, trừ 2 image
+Postgres ở mục "Chuyển sang 1 major version mới của Postgres" của `README.md`. Các bước ở đó dùng
+image của phiên bản cũ để đọc 1 volume cũ, và image của phiên bản mới để dump data của volume đó.
+Cả 2 việc đều không cần 1 minor version cụ thể nào, nên 2 image này chỉ có tag ghi major version,
+không kèm digest.
 
 Digest được ghi ngay sau 1 tag có ghi phiên bản ở các image sau: image Maven và image JRE trong
 `backend/Dockerfile`, 4 image trong `docker-compose.yml`, `initContainer.image` của chart,
@@ -3781,13 +3784,13 @@ Các class `ContainerImages` trong test Testcontainers ghi đúng digest Postgre
 `docker-compose.yml` nhưng không kèm tag, vì Testcontainers không chấp nhận tag và digest đi cùng
 nhau.
 
-Các Docker Official Image (ở đây là `postgres`, `maven` và `eclipse-temurin`) không chỉ ra phiên bản
-mới mà còn được build lại dưới cùng 1 tag có ghi phiên bản, ví dụ khi base image của chúng được cập
-nhật. Dependabot theo dõi các image trong `backend/Dockerfile`, `docker-compose.yml` và chart (xem
-mục "Dependabot" bên dưới). Nó đề xuất phiên bản mới hơn của chúng, trừ các phiên bản bị bỏ qua, và
-có thể đề xuất digest mới của 1 tag được build lại. Mọi pin image còn lại chỉ đổi bằng tay. Để tự
-lấy 1 bản build lại, hãy lấy lại digest của chính tag đó. Để chuyển sang phiên bản mới hơn, hãy chọn
-tag của phiên bản đó trước, rồi lấy digest của nó. Với Postgres:
+Các Docker Official Image (ở đây là `postgres`, `maven` và `eclipse-temurin`) không chỉ có thêm
+phiên bản mới mà còn được build lại dưới cùng 1 tag có ghi phiên bản, ví dụ khi base image của
+chúng được cập nhật. Dependabot theo dõi các image trong `backend/Dockerfile`, `docker-compose.yml`
+và chart (xem mục "Dependabot" bên dưới). Nó đề xuất phiên bản mới hơn của chúng, trừ các phiên bản
+bị bỏ qua, và có thể đề xuất digest mới của 1 tag được build lại. Mọi pin image còn lại chỉ đổi
+bằng tay. Để tự lấy 1 bản build lại, hãy lấy lại digest của chính tag đó. Để chuyển sang phiên bản
+mới hơn, hãy chọn tag của phiên bản đó trước, rồi lấy digest của nó. Với Postgres:
 
 ```bash
 image='postgres:<tag>'
@@ -3803,13 +3806,14 @@ hiện trong workflow; hook `pre-commit` đọc tên image từ đó. Nâng imag
 build lại cả 6.
 
 `scripts/check-consistency.sh`, do `test` chạy (xem "Workflow làm gì"), fail khi các bản sao của 1
-pin bị lệch nhau. Tag của các image Postgres và Kafka, và `version` của Strimzi, phải ghi đầy đủ
-phiên bản Postgres và Kafka. Tên volume `postgres<major>-data` trong `docker-compose.yml` và
+pin bị lệch nhau. Tag của các image Postgres và Kafka đã pin, và `version` của Strimzi, phải ghi
+đầy đủ phiên bản Postgres và Kafka. Tên volume `postgres<major>-data` trong `docker-compose.yml` và
 `README.md`, cùng các bản sao phiên bản Postgres trong runbook này, chỉ ghi major version. Các bản
 sao phiên bản Kafka trong runbook này chỉ ghi major.minor. Vì vậy 1 lần nâng minor version của
 Postgres hay patch version của Kafka không làm các bản sao đó phải đổi. Java được so theo major
 version ở mọi nơi. Script cũng fail khi 1 image trong `docker-compose.yml` hoặc 1 base image trong
-`backend/Dockerfile` không có digest. Nó không biết được 1 digest có thuộc về tag của nó hay không.
+`backend/Dockerfile` không có digest. Script không biết được 1 digest có thuộc về tag đi kèm hay
+không.
 
 Những thứ repo này không pin theo digest: những gì Bước 3 cài. Mỗi chart hoặc manifest, ở phiên
 bản đã pin, tự chọn image của nó, phần lớn theo tag. Các thành phần đó cũng tự chọn image mà chúng

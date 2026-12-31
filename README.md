@@ -425,7 +425,7 @@ docker inspect "${old_project:?}-postgres-1" --format '{{range .Config.Env}}{{pr
 - If the output contains `PG_MAJOR=16`, set `old_user` to its `POSTGRES_USER` value, and note all the usernames and passwords for step 5. In `.env`, `POSTGRES_USER` is called `DB_USERNAME` and `POSTGRES_PASSWORD` is called `DB_PASSWORD`; the others have the same names.
 - If it shows an error or another `PG_MAJOR`, use the values in `.env.example`, for `old_user` too.
 
-1. Stop the old version. In your home folder Compose finds no `docker-compose.yml`, so it goes by the project name alone, which works even if the old checkout is gone:
+1. Stop the old version, so that its data doesn't change while you copy it. In your home folder Compose finds no `docker-compose.yml`, so it goes by the project name alone, which works even if the old checkout is gone:
 
    ```bash
    cd ~
@@ -452,15 +452,15 @@ docker inspect "${old_project:?}-postgres-1" --format '{{range .Config.Env}}{{pr
    - `role "…" does not exist`: correct `old_user` and repeat this step.
    - `database "order_db" does not exist`, or a number that can't be right: the volume belongs to another project. Correct `old_project` and start again from step 1.
    - `superuser password is not specified` (in the logs): the volume is empty, so it isn't the one that holds your data. Correct `old_project` and start again from step 1. Don't set a password: Postgres would then create a new, empty database.
-3. Dump the data:
+3. Dump the data with the new version's `pg_dumpall`. The PostgreSQL documentation recommends it over the old version's, because it may have improvements that the old one lacks. The first command runs the new `pg_dumpall` in a second container, which shares `cafe-pg-old`'s network and so reaches Postgres 16 at `localhost`:
 
    ```bash
-   docker exec cafe-pg-old pg_dumpall -U "${old_user:?}" > ~/cafe-dump.sql
-   grep 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql
+   docker run --rm --network container:cafe-pg-old postgres:18 pg_dumpall -h localhost -U "${old_user:?}" > ~/cafe-dump.sql &&
+     grep 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql
    ```
 
-   `grep` must print that line, which `pg_dumpall` writes only after it has dumped every database. If it prints nothing, resolve the error that `pg_dumpall` printed, then dump again.
-4. Stop and remove the container, which leaves the old volume in place:
+   `grep` must print that line, which `pg_dumpall` writes only after it has dumped every database. If it prints nothing, resolve the error that the first command printed, then dump again.
+4. Stop and remove `cafe-pg-old`, which leaves the old volume in place:
 
    ```bash
    docker stop cafe-pg-old
@@ -1121,7 +1121,7 @@ docker inspect "${old_project:?}-postgres-1" --format '{{range .Config.Env}}{{pr
 - Nếu output có `PG_MAJOR=16`, hãy đặt `old_user` theo giá trị `POSTGRES_USER` trong đó, và ghi lại mọi username và password để dùng ở bước 5. Trong `.env`, `POSTGRES_USER` có tên là `DB_USERNAME` và `POSTGRES_PASSWORD` có tên là `DB_PASSWORD`; các biến còn lại giữ nguyên tên.
 - Nếu lệnh báo lỗi hoặc in ra 1 `PG_MAJOR` khác, hãy dùng các giá trị trong `.env.example`, kể cả cho `old_user`.
 
-1. Dừng version cũ. Trong thư mục home, Compose không tìm thấy `docker-compose.yml` nào nên chỉ dựa vào tên project; cách này dùng được cả khi không còn bản checkout cũ:
+1. Dừng version cũ để data của nó không thay đổi trong lúc bạn chép. Trong thư mục home, Compose không tìm thấy `docker-compose.yml` nào nên chỉ dựa vào tên project; cách này dùng được cả khi không còn bản checkout cũ:
 
    ```bash
    cd ~
@@ -1148,15 +1148,15 @@ docker inspect "${old_project:?}-postgres-1" --format '{{range .Config.Env}}{{pr
    - `role "…" does not exist`: sửa `old_user` rồi làm lại bước này.
    - `database "order_db" does not exist`, hoặc 1 con số rõ ràng là sai: volume này thuộc về 1 project khác. Hãy sửa `old_project` rồi làm lại từ bước 1.
    - `superuser password is not specified` (trong log): volume này trống, nên không phải là volume chứa data của bạn. Hãy sửa `old_project` rồi làm lại từ bước 1. Đừng đặt password: nếu đặt, Postgres sẽ tạo 1 database trống mới.
-3. Dump data:
+3. Dump data bằng `pg_dumpall` của version mới. Tài liệu của PostgreSQL khuyến nghị cách này, vì `pg_dumpall` của version mới có thể có những cải tiến mà `pg_dumpall` của version cũ không có. Lệnh đầu tiên chạy `pg_dumpall` của version mới trong 1 container khác; container này dùng chung network với `cafe-pg-old` nên kết nối được tới Postgres 16 qua `localhost`:
 
    ```bash
-   docker exec cafe-pg-old pg_dumpall -U "${old_user:?}" > ~/cafe-dump.sql
-   grep 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql
+   docker run --rm --network container:cafe-pg-old postgres:18 pg_dumpall -h localhost -U "${old_user:?}" > ~/cafe-dump.sql &&
+     grep 'PostgreSQL database cluster dump complete' ~/cafe-dump.sql
    ```
 
-   `PostgreSQL database cluster dump complete` phải được in ra trên console sau khi đã dump xong trên mọi database. Nếu `grep` không in được gì, hãy xử lý lỗi mà `pg_dumpall` đã in ra, rồi dump lại.
-4. Dừng và xoá container; volume cũ vẫn được giữ nguyên:
+   `grep` phải in ra dòng `PostgreSQL database cluster dump complete`; `pg_dumpall` chỉ ghi dòng này sau khi đã dump xong mọi database. Nếu `grep` không in được gì, hãy xử lý lỗi mà lệnh đầu tiên đã in ra, rồi dump lại.
+4. Dừng và xoá `cafe-pg-old`; volume cũ vẫn được giữ nguyên:
 
    ```bash
    docker stop cafe-pg-old
