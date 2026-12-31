@@ -127,9 +127,11 @@ are written as plain bash. On Git Bash for Windows, `gcloud` needs `CLOUDSDK_PYT
   `charts/cafe/values.yaml`'s `global.gcpProjectId` (which renders each `SecretProviderClass`'s
   `resourceName:` paths and each ServiceAccount's `iam.gke.io/gcp-service-account` annotation),
   `k8s/data-layer/postgres-cluster.yaml`'s `serviceAccountTemplate` annotation, and
-  `k8s/data-layer/postgres-backup.yaml`'s `destinationPath`. This guide uses the actual values from
+  `k8s/data-layer/postgres-backup.yaml`'s `destinationPath`. Step 9's GCP setup also needs
+  `GH_REPO_ID`, the numeric ID of the GitHub repository whose `master` runs may push images, and
+  `GH_OWNER_ID`, the numeric ID of that repository's owner. This guide uses the actual values from
   this repo (`cafe-microservices` / `cafe-cluster` / `us-central1-a` /
-  `gs://cafe-microservices-cafe-pg-backups`) as examples; substitute your own.
+  `gs://cafe-microservices-cafe-pg-backups`, and these two IDs) as examples; substitute your own.
 
 Set the default project and enable the APIs this guide uses (on a fresh project the first
 `gcloud` call would otherwise prompt or fail):
@@ -141,8 +143,8 @@ gcloud services enable compute.googleapis.com container.googleapis.com secretman
 
 Step 9 also needs a GitHub repository with Actions enabled and admin access to it (to configure
 branch protection) — no extra CLI tooling beyond `gcloud` (and `docker`, only for the local
-tasks listed above), though the GitHub CLI (`gh`) is a convenient way to trigger the first
-manual run.
+tasks listed above), though the GitHub CLI (`gh`) is a convenient way to look up the numeric
+IDs of the repository and its owner, and to trigger the first manual run.
 
 ### Budget alert
 
@@ -909,7 +911,13 @@ AR_REPO=cafe-images
 CI_SA=github-actions-ci
 WIF_POOL=github-actions-pool
 WIF_PROVIDER=github-actions-provider
-GH_REPO=tanhutminh/cafe-microservice-project
+# The numeric IDs of this guide's GitHub repository and its owner; replace both. To look up yours,
+# in the same order:
+# gh api "repos/<owner>/<repo>" --jq '.id, .owner.id'
+# Without gh, for a public repository: open https://api.github.com/repos/<owner>/<repo> and read
+# the top-level "id" and the "id" inside "owner".
+GH_REPO_ID=1333439469
+GH_OWNER_ID=22784303
 
 # The registry the workflow pushes to. --immutable-tags: a pushed content-hash tag can never be
 # moved to a different image, so what deploy.sh checked is what the nodes pull. A tagged image can't
@@ -954,18 +962,20 @@ gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" \
 # with no per-pod-equivalent component). The attribute-condition restricts it to this exact repo
 # AND to runs whose ref is master (here, a push or a workflow_dispatch on master; a pull_request
 # run's ref is refs/pull/<n>/merge), not just anyone who learns the provider's resource name.
+# The condition and the IAM binding identify the repo by ID: if the owner's account is renamed or
+# deleted, someone else could take its name and recreate the repo, but an ID is never reused.
 gcloud iam workload-identity-pools create "$WIF_POOL" \
   --project="$PROJECT_ID" --location=global --display-name="GitHub Actions"
 gcloud iam workload-identity-pools providers create-oidc "$WIF_PROVIDER" \
   --project="$PROJECT_ID" --location=global --workload-identity-pool="$WIF_POOL" \
   --display-name="GitHub Actions OIDC" \
-  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
-  --attribute-condition="assertion.repository=='${GH_REPO}' && assertion.ref=='refs/heads/master'" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.ref=assertion.ref,attribute.repository_id=assertion.repository_id,attribute.repository_owner_id=assertion.repository_owner_id" \
+  --attribute-condition="assertion.repository_id=='${GH_REPO_ID}' && assertion.repository_owner_id=='${GH_OWNER_ID}' && assertion.ref=='refs/heads/master'" \
   --issuer-uri="https://token.actions.githubusercontent.com"
 gcloud iam service-accounts add-iam-policy-binding \
   "${CI_SA}@${PROJECT_ID}.iam.gserviceaccount.com" --project="$PROJECT_ID" \
   --role=roles/iam.workloadIdentityUser \
-  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repository/${GH_REPO}"
+  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repository_id/${GH_REPO_ID}"
 
 # The workflow file needs this exact resource name in its workload_identity_provider field
 gcloud iam workload-identity-pools providers describe "$WIF_PROVIDER" \
@@ -976,6 +986,20 @@ gcloud iam workload-identity-pools providers describe "$WIF_PROVIDER" \
 No GitHub Secret is needed for any of this — Workload Identity Federation exchanges GitHub's own
 OIDC token for a short-lived GCP access token at request time, so there is no static credential
 to store or leak in the first place.
+
+The provider's attribute condition checks the owner's ID as well as the repository's, so it accepts
+the repository's runs only while the repository belongs to that owner.
+
+To change a provider that already exists (for example, to correct an ID):
+
+- Paste the whole block above again with the right IDs, and with `update-oidc` in place of
+  `create-oidc`. The other create commands then fail harmlessly, because their resources exist.
+- If the `--member` of the block's last `add-iam-policy-binding` command changed, also remove the
+  old binding: run that command with `remove-iam-policy-binding` and the old `--member`. To look up
+  the old `--member`, run
+  `gcloud iam service-accounts get-iam-policy "${CI_SA}@${PROJECT_ID}.iam.gserviceaccount.com"`.
+
+Don't delete the provider: its name can't be reused for 30 days.
 
 ### What the workflow does
 
@@ -2253,7 +2277,7 @@ the Notes column for where the mapping breaks down.
 | Persistent Disk (`pd-standard`/`pd-balanced`/`pd-ssd`) | EBS (`gp2`/`gp3`/`io1`/`io2`/`st1`/`sc1`) | Network-attached block storage tiers; `pd-standard` ≈ `st1`/`sc1` (HDD), `pd-balanced` ≈ `gp3`, `pd-ssd` sits roughly between `gp3` and `io1`/`io2` (no exact match); `pd-extreme` (not used here) is the closest analogue of the provisioned-IOPS `io1`/`io2`. A `Retain`-policy PV's disk outlives the PV and is deleted by hand with `gcloud compute disks delete`, like an EBS volume with `aws ec2 delete-volume`. A node's boot disk (`--disk-type`/`--disk-size` on a node pool) is a Persistent Disk too (or a Hyperdisk, on machine types that support it), like the EBS root volume of an EC2 instance; an EKS managed node group sets the root volume's size with `diskSize`, and its volume type only through a launch template. |
 | PD CSI driver (`pdcsi-node`) + built-in StorageClasses (`standard-rwo` default, `standard`) | EBS CSI driver (EKS add-on) + StorageClasses (legacy in-tree `gp2`, not default on new clusters since EKS 1.30; a `gp3` class — the EBS CSI add-on's optional default, or one you create) | Provisions PersistentVolumes from block storage (the Persistent Disk row covers the disk tiers). `standard-rwo` (`pd-balanced`) is CSI-native and binds `WaitForFirstConsumer`; `standard` (`pd-standard`) is the counterpart of EKS's legacy `gp2` class by provisioner, not disk type: both keep an in-tree provisioner name (`kubernetes.io/gce-pd`, `kubernetes.io/aws-ebs`) that CSI migration routes to the CSI driver. Unlike `gp2`, which binds `WaitForFirstConsumer`, `standard` binds `Immediate`. Kafka's volumes and the restore rehearsal use `standard`; all built-in classes reclaim `Delete`. GKE ships the driver preinstalled; on EKS it is an add-on that needs its own IAM setup. |
 | Workload Identity Federation | IAM Roles for Service Accounts (IRSA) / EKS Pod Identity | Both let a pod assume a cloud IAM identity with no static key. IRSA wires this through an OIDC provider registered against the cluster; EKS Pod Identity (newer) simplifies the same idea. The workload pool (`<project>.svc.id.goog`, used in `serviceAccount:<pool>[ns/ksa]` members) is the trust anchor, like the IAM OIDC provider in IRSA; Pod Identity has no counterpart. GCP creates the pool automatically, once per project. |
-| Workload Identity Federation **for external identities** (GitHub Actions OIDC, Step 9) | IAM OIDC identity provider + `AssumeRoleWithWebIdentity` | Same underlying mechanism as the row above, but the caller is a GitHub Actions run authenticated via its own OIDC token, not a Kubernetes pod — no per-pod/per-node component involved, just a workload identity pool + provider + one IAM binding. AWS's IAM OIDC identity provider plays the same trust-anchor role as the pool. |
+| Workload Identity Federation **for external identities** (GitHub Actions OIDC, Step 9) | IAM OIDC identity provider + `AssumeRoleWithWebIdentity` | Same underlying mechanism as the row above, but the caller is a GitHub Actions run authenticated via its own OIDC token, not a Kubernetes pod — no per-pod/per-node component involved, just a workload identity pool + provider + one IAM binding. AWS's IAM OIDC identity provider plays the same trust-anchor role as the pool. On GCP, the provider's attribute mapping copies token claims into attributes, and its attribute condition accepts only tokens with the expected values (here the repository ID, owner ID and ref). The IAM binding's `principalSet://` member then selects the pool's identities by one of those attributes (here the repository ID). On AWS, the role's trust policy does the work of both the condition and the binding: its `Condition` can test the same token claims. |
 | Security Token Service (`sts.googleapis.com`) + IAM Service Account Credentials API (`iamcredentials.googleapis.com`) | AWS STS (`sts:AssumeRoleWithWebIdentity`) | The APIs that actually perform the OIDC-token-for-access-token exchange behind both Workload Identity Federation rows above — a one-time per-project enablement (see Prerequisites). |
 | `docker login` with username `oauth2accesstoken` and a Workload-Identity-issued access token as the password (Step 9) | `aws ecr get-login-password` | Both turn a short-lived cloud credential into what the Docker CLI needs to push; GCP reuses Docker's generic username/password login instead of a dedicated helper command. |
 | `gke-metadata-server` | EKS Pod Identity Agent | The per-node pod that serves Workload Identity credentials to pods. Closest analogue only: IRSA needs no such per-node pod. |
@@ -2444,9 +2468,12 @@ mục "Yêu cầu môi trường").
   render ra đường dẫn `resourceName:` của từng `SecretProviderClass` và annotation
   `iam.gke.io/gcp-service-account` của từng ServiceAccount), annotation `serviceAccountTemplate`
   trong `k8s/data-layer/postgres-cluster.yaml`, và `destinationPath` trong
-  `k8s/data-layer/postgres-backup.yaml`. Tài liệu này dùng đúng giá trị thật của repo này
+  `k8s/data-layer/postgres-backup.yaml`. Phần thiết lập GCP ở Bước 9 còn cần `GH_REPO_ID` (ID dạng
+  số của repository GitHub mà các lần chạy trên `master` được phép push image) và `GH_OWNER_ID` (ID
+  dạng số của chủ sở hữu repository đó). Tài liệu này dùng đúng giá trị thật của repo này
   (`cafe-microservices` / `cafe-cluster` / `us-central1-a` /
-  `gs://cafe-microservices-cafe-pg-backups`) làm ví dụ; thay bằng giá trị của bạn.
+  `gs://cafe-microservices-cafe-pg-backups`, cùng 2 ID vừa nêu) làm ví dụ; thay bằng giá trị của
+  bạn.
 
 Đặt project mặc định và bật các API mà tài liệu này dùng (trên project mới, lệnh `gcloud` đầu
 tiên sẽ hỏi hoặc báo lỗi nếu chưa bật):
@@ -2458,7 +2485,8 @@ gcloud services enable compute.googleapis.com container.googleapis.com secretman
 
 Bước 9 còn cần một repository GitHub đã bật Actions và quyền admin trên repo đó (để cấu hình
 branch protection) — không cần thêm CLI nào ngoài `gcloud` (và `docker`, chỉ cho các việc chạy
-ở local đã liệt kê ở trên), dù GitHub CLI (`gh`) là cách tiện lợi để chạy lần đầu thủ công.
+ở local đã liệt kê ở trên), dù GitHub CLI (`gh`) là cách tiện lợi để tra ID dạng số của repository
+và của chủ sở hữu repository, cũng như để chạy lần đầu thủ công.
 
 ### Cảnh báo ngân sách (budget alert)
 
@@ -3231,7 +3259,13 @@ AR_REPO=cafe-images
 CI_SA=github-actions-ci
 WIF_POOL=github-actions-pool
 WIF_PROVIDER=github-actions-provider
-GH_REPO=tanhutminh/cafe-microservice-project
+# The numeric IDs of this guide's GitHub repository and its owner; replace both. To look up yours,
+# in the same order:
+# gh api "repos/<owner>/<repo>" --jq '.id, .owner.id'
+# Without gh, for a public repository: open https://api.github.com/repos/<owner>/<repo> and read
+# the top-level "id" and the "id" inside "owner".
+GH_REPO_ID=1333439469
+GH_OWNER_ID=22784303
 
 # The registry the workflow pushes to. --immutable-tags: a pushed content-hash tag can never be
 # moved to a different image, so what deploy.sh checked is what the nodes pull. A tagged image can't
@@ -3276,18 +3310,20 @@ gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" \
 # with no per-pod-equivalent component). The attribute-condition restricts it to this exact repo
 # AND to runs whose ref is master (here, a push or a workflow_dispatch on master; a pull_request
 # run's ref is refs/pull/<n>/merge), not just anyone who learns the provider's resource name.
+# The condition and the IAM binding identify the repo by ID: if the owner's account is renamed or
+# deleted, someone else could take its name and recreate the repo, but an ID is never reused.
 gcloud iam workload-identity-pools create "$WIF_POOL" \
   --project="$PROJECT_ID" --location=global --display-name="GitHub Actions"
 gcloud iam workload-identity-pools providers create-oidc "$WIF_PROVIDER" \
   --project="$PROJECT_ID" --location=global --workload-identity-pool="$WIF_POOL" \
   --display-name="GitHub Actions OIDC" \
-  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
-  --attribute-condition="assertion.repository=='${GH_REPO}' && assertion.ref=='refs/heads/master'" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.ref=assertion.ref,attribute.repository_id=assertion.repository_id,attribute.repository_owner_id=assertion.repository_owner_id" \
+  --attribute-condition="assertion.repository_id=='${GH_REPO_ID}' && assertion.repository_owner_id=='${GH_OWNER_ID}' && assertion.ref=='refs/heads/master'" \
   --issuer-uri="https://token.actions.githubusercontent.com"
 gcloud iam service-accounts add-iam-policy-binding \
   "${CI_SA}@${PROJECT_ID}.iam.gserviceaccount.com" --project="$PROJECT_ID" \
   --role=roles/iam.workloadIdentityUser \
-  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repository/${GH_REPO}"
+  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repository_id/${GH_REPO_ID}"
 
 # The workflow file needs this exact resource name in its workload_identity_provider field
 gcloud iam workload-identity-pools providers describe "$WIF_PROVIDER" \
@@ -3298,6 +3334,21 @@ gcloud iam workload-identity-pools providers describe "$WIF_PROVIDER" \
 Không cần GitHub Secret nào cho phần này — Workload Identity Federation đổi token OIDC riêng của
 GitHub lấy 1 access token GCP có thời hạn ngắn ngay tại thời điểm chạy, nên ngay từ đầu đã không
 có credential tĩnh nào cần lưu hay có thể bị lộ.
+
+Attribute condition của provider kiểm tra cả ID của chủ sở hữu lẫn ID của repository, nên các
+lần chạy của repository chỉ được chấp nhận khi repository còn thuộc về chủ sở hữu đó.
+
+Để thay đổi 1 provider đã có (ví dụ để sửa 1 ID):
+
+- Trong block ở trên, sửa các ID cho đúng và thay `create-oidc` bằng `update-oidc`, rồi dán lại toàn
+  bộ block. Khi đó, các lệnh create còn lại sẽ báo lỗi vì tài nguyên đã tồn tại, nhưng không gây
+  hại gì.
+- Nếu `--member` của lệnh `add-iam-policy-binding` cuối cùng trong block đã thay đổi, cũng cần gỡ
+  binding cũ: chạy lệnh đó với `remove-iam-policy-binding` thay cho `add-iam-policy-binding`,
+  và dùng `--member` cũ. Để tra `--member` cũ, chạy
+  `gcloud iam service-accounts get-iam-policy "${CI_SA}@${PROJECT_ID}.iam.gserviceaccount.com"`.
+
+Đừng xoá provider: tên của provider sẽ không dùng lại được trong 30 ngày.
 
 ### Workflow làm gì
 
@@ -4576,7 +4627,7 @@ biết chỗ nào việc đối chiếu không còn chính xác.
 | Persistent Disk (`pd-standard`/`pd-balanced`/`pd-ssd`) | EBS (`gp2`/`gp3`/`io1`/`io2`/`st1`/`sc1`) | Các tier lưu trữ block gắn qua mạng; `pd-standard` ≈ `st1`/`sc1` (HDD), `pd-balanced` ≈ `gp3`, `pd-ssd` nằm khoảng giữa `gp3` và `io1`/`io2` (không có tương đương chính xác); `pd-extreme` (không dùng ở đây) là tương đương gần nhất của `io1`/`io2` provisioned-IOPS. Đĩa của 1 PV có policy `Retain` tồn tại lâu hơn PV và phải tự xoá bằng `gcloud compute disks delete`, giống 1 EBS volume với `aws ec2 delete-volume`. Boot disk của 1 node (`--disk-type`/`--disk-size` trên 1 node pool) cũng là 1 Persistent Disk (hoặc 1 Hyperdisk, với các loại máy hỗ trợ nó), giống EBS root volume của 1 EC2 instance; 1 EKS managed node group đặt kích thước root volume bằng `diskSize`, còn loại volume thì chỉ đặt được qua 1 launch template. |
 | PD CSI driver (`pdcsi-node`) + built-in StorageClasses (`standard-rwo` default, `standard`) | EBS CSI driver (EKS add-on) + StorageClasses (legacy in-tree `gp2`, not default on new clusters since EKS 1.30; a `gp3` class — the EBS CSI add-on's optional default, or one you create) | Cấp PersistentVolume từ block storage (dòng Persistent Disk đã nói về các tier đĩa). `standard-rwo` (`pd-balanced`) dùng CSI trực tiếp và bind theo `WaitForFirstConsumer`; `standard` (`pd-standard`) tương ứng với class `gp2` cũ của EKS xét theo provisioner, không phải loại đĩa: cả 2 vẫn mang tên provisioner in-tree (`kubernetes.io/gce-pd`, `kubernetes.io/aws-ebs`), được CSI migration chuyển sang CSI driver. Khác với `gp2` (bind theo `WaitForFirstConsumer`), `standard` bind ngay (`Immediate`). Volume của Kafka và lần tập dượt restore dùng `standard`; mọi class có sẵn đều reclaim `Delete`. GKE cài sẵn driver; trên EKS đây là add-on cần cấu hình IAM riêng. |
 | Workload Identity Federation | IAM Roles for Service Accounts (IRSA) / EKS Pod Identity | Cả 2 đều cho phép 1 pod nhận danh tính IAM của cloud mà không cần static key. IRSA nối qua 1 OIDC provider đăng ký với cluster; EKS Pod Identity (mới hơn) đơn giản hoá cùng ý tưởng đó. Workload pool (`<project>.svc.id.goog`, dùng trong member `serviceAccount:<pool>[ns/ksa]`) là điểm neo tin cậy, giống IAM OIDC provider của IRSA; Pod Identity không có khái niệm tương ứng. GCP tự tạo pool, 1 lần cho mỗi project. |
-| Workload Identity Federation **for external identities** (GitHub Actions OIDC, Step 9) | IAM OIDC identity provider + `AssumeRoleWithWebIdentity` | Cùng cơ chế nền tảng với dòng phía trên, nhưng bên gọi là 1 lần chạy GitHub Actions xác thực qua token OIDC của chính nó, không phải 1 pod Kubernetes — không có thành phần nào theo pod/node, chỉ cần 1 workload identity pool + provider + 1 IAM binding. IAM OIDC identity provider của AWS đóng vai trò điểm neo tin cậy giống pool ở đây. |
+| Workload Identity Federation **for external identities** (GitHub Actions OIDC, Step 9) | IAM OIDC identity provider + `AssumeRoleWithWebIdentity` | Cùng cơ chế nền tảng với dòng phía trên, nhưng bên gọi là 1 lần chạy GitHub Actions xác thực qua token OIDC của chính nó, không phải 1 pod Kubernetes — không có thành phần nào theo pod/node, chỉ cần 1 workload identity pool + provider + 1 IAM binding. IAM OIDC identity provider của AWS đóng vai trò điểm neo tin cậy giống pool ở đây. Trên GCP, attribute mapping của provider copy các claim trong token vào các attribute, còn attribute condition của provider chỉ chấp nhận token có đúng các giá trị mong đợi (ở đây là ID của repository, ID của chủ sở hữu và ref). Sau đó, member `principalSet://` của IAM binding chọn các danh tính trong pool theo 1 trong các attribute đó (ở đây là ID của repository). Trên AWS, trust policy của role đóng vai trò của cả condition lẫn binding: `Condition` trong trust policy cũng có thể kiểm tra chính các claim nói trên của token. |
 | Security Token Service (`sts.googleapis.com`) + IAM Service Account Credentials API (`iamcredentials.googleapis.com`) | AWS STS (`sts:AssumeRoleWithWebIdentity`) | Các API thực sự thực hiện việc đổi token OIDC lấy access token đứng sau cả 2 dòng Workload Identity Federation ở trên — chỉ cần bật 1 lần cho mỗi project (xem mục "Yêu cầu môi trường"). |
 | `docker login` with username `oauth2accesstoken` and a Workload-Identity-issued access token as the password (Step 9) | `aws ecr get-login-password` | Cả 2 đều biến 1 credential cloud có thời hạn ngắn thành thứ Docker CLI cần để push; GCP tái dùng cơ chế login username/password chung của Docker thay vì 1 lệnh helper riêng. |
 | `gke-metadata-server` | EKS Pod Identity Agent | Pod chạy trên mỗi node, cấp credential Workload Identity cho các pod. Chỉ là tương đương gần nhất: IRSA không cần pod theo node như vậy. |
